@@ -1,0 +1,10 @@
+.env
+*.pyc
+__pycache__/
+*.egg-info/
+dist/
+build/
+.pytest_cache/
+catalog_*.yaml
+catalog_*_v1.yaml
+smoke_result.txt

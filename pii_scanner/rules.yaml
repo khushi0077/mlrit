@@ -1,0 +1,567 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# PII Scanner – detection rules
+# ─────────────────────────────────────────────────────────────────────────────
+# Column-name matching: each hint is compared against the LOWER-CASE name.
+# For word-part matching the column name is split on _ and each part is compared.
+# Regex matching: applied to string values in batches.
+#
+# Threshold policy (fail-closed):
+#   validated detectors  (card_luhn, pan, ssn, aadhaar, upi, ifsc):
+#       even 1 hit flags the column.
+#   pattern detectors    (phone, email, dob_freetext):
+#       any hit in free-text/JSON → flag immediately.
+#       in structured columns: any hit → flag; below min_count → REVIEW.
+#   safe columns:
+#       NON_SENSITIVE only when a safe hint matches AND value scan finds zero hits.
+#   everything else:  REVIEW (fail-closed, never NON_SENSITIVE by default).
+# ─────────────────────────────────────────────────────────────────────────────
+
+# ── 0. Human-decision overrides ──────────────────────────────────────────────
+# Each entry gives an explicit tag with a mandatory reason.
+# The scanner applies these after all automatic detection, overriding the result.
+# NEVER use this to downgrade a validated hit (card, PAN, SSN, Aadhaar).
+# Use it only for structurally-safe or publicly-known columns where the
+# automatic detector fires for the wrong reason.
+overrides:
+  - table: branches
+    column: branch_phone
+    tag: PII_HIGH
+    pii_types: [PHONE]
+    reason: >
+      Branch phone numbers are real phone numbers even though they are
+      publicly listed. They must still be masked for roles below Admin.
+
+  - table: branches
+    column: branch_email
+    tag: PII_HIGH
+    pii_types: [EMAIL]
+    reason: >
+      Branch e-mail addresses are publicly listed but are still real
+      contact points; keep PII_HIGH so masking policy applies.
+
+  - table: branches
+    column: opened_on
+    tag: NON_SENSITIVE
+    pii_types: []
+    reason: >
+      Branch opening date is a business operational date, not a person's
+      date of birth. The DOB regex fires on all date-shaped values; this
+      override corrects that for a column whose semantics are clearly public.
+
+  - table: transactions
+    column: txn_ts
+    tag: NON_SENSITIVE
+    pii_types: []
+    reason: >
+      Transaction timestamp is an operational event date, not a DOB.
+      DOB regex fires on all date-shaped values; override to NON_SENSITIVE.
+
+  - table: transactions
+    column: rrn
+    tag: REVIEW
+    pii_types: [REFERENCE_NUMBER]
+    reason: >
+      RRN (Retrieval Reference Number) is a 12-digit payment-network ref.
+      It matches phone and Aadhaar patterns purely by digit count, but
+      contains no personal data. Tagged REVIEW so a human can confirm
+      before Phase 2 masking is applied.
+
+  - table: transactions
+    column: txn_id
+    tag: FINANCIAL_CONFIDENTIAL
+    pii_types: [TRANSACTION_ID]
+    reason: >
+      txn_id is a 16-digit internal ID. It fails Luhn (not a card) and
+      starts with 1000… (not a mobile number starting 6-9). The phone_in
+      regex fired because the pattern is too broad for 16-digit strings.
+      FINANCIAL_CONFIDENTIAL is correct: it identifies a transaction and
+      must be masked for Analyst role.
+
+  - table: cards
+    column: EXP_MM
+    tag: FINANCIAL_CONFIDENTIAL
+    pii_types: [CARD_EXPIRY]
+    reason: >
+      Card expiry month is part of the card credential set. Must be masked
+      for Support and Analyst roles.
+
+  - table: cards
+    column: EXP_YYYY
+    tag: FINANCIAL_CONFIDENTIAL
+    pii_types: [CARD_EXPIRY]
+    reason: >
+      Card expiry year is part of the card credential set. Must be masked
+      for Support and Analyst roles.
+
+  - table: customers
+    column: gender
+    tag: REVIEW
+    pii_types: [DEMOGRAPHIC]
+    reason: >
+      Gender is a demographic attribute. Some regulations treat it as PII;
+      others do not. Tagged REVIEW for a human to decide the masking policy
+      before Phase 2.
+
+# ── 1. Safe-column hints ──────────────────────────────────────────────────────
+# A column is NON_SENSITIVE only if its name matches one of these hints AND
+# no detector finds any value hits.  Everything else defaults to REVIEW.
+#
+# DATE / TIMESTAMP columns: they are safe by name hint alone because the DOB
+# regex fires on every date-shaped value. The exception is columns whose name
+# contains "dob" or "birth" – those are handled by the DOB column hint below.
+safe_column_hints:
+  # Operational state / category fields
+  - status
+  - flag
+  - mode
+  - channel
+  - region
+  - segment
+  - category
+  - priority
+  - decision
+  - occupation
+  - lang
+  - currency
+  - dr_cr
+  - tenure
+  - card_network
+  - card_variant
+  - card_status
+  - kyc_status
+  - kyc_mode
+  - ovd_type
+  - residency_status
+  - tax_form
+  - tin_country
+  - emp_type
+  - loan_type
+  - txn_status
+  - home_branch
+  - nominee_rel
+  # Rate / score fields that are financial but already tagged via column_hints
+  # (listed here so the DOB regex doesn't claim them)
+  - int_rate_pct
+  - roi_pct
+  # Date / timestamp columns that are operational, NOT date-of-birth.
+  # The DOB regex matches all date-shaped values; we correct that here.
+  # dob_dt and birth_* are excluded (handled by DOB column hint).
+  - open_dt
+  - last_txn_dt
+  - customer_since
+  - issued_on
+  - applied_on
+  - verified_on
+  - next_review_dt
+  - resolved_ts
+  - fatca_reported_on
+  - txn_ts
+  - created_ts
+  - last_login_ts
+  - opened_on
+  # Structural identifiers that carry no personal data on their own
+  - branch_code
+  # Card expiry: safe hint so DOB regex doesn't fire; tagged FC via override
+  - exp_mm
+  - exp_yyyy
+  # Type columns whose word "acct" or "account" is part of the name but
+  # the column holds a category code, not an account number
+  - acct_type
+  - acct_status
+  - card_type
+
+# ── 2. Column-name hints → PII type ──────────────────────────────────────────
+# matched case-insensitively against the full column name or word parts.
+# word_part: true  → match against each _-separated word.
+column_hints:
+  # ── Customer / internal identifier (new type) ────────────────────────────
+  # customer_id, kyc_id, app_id, ticket_id, card_ref, etc.
+  # These identify individuals and must be masked, but they are NOT person names.
+  # Applies to full-name matches first so "customer_id" beats the word-part "id" check.
+  - hint: [customer_id, cust_id, kyc_id, app_id, ticket_id, card_ref,
+           account_id, user_id, member_id]
+    pii_type: CUSTOMER_ID
+    tag: PII_HIGH
+    word_part: false
+
+  # ── Person name ──────────────────────────────────────────────────────────
+  - hint: [cust_nm, pita_nm, name_on_card, nominee_nm, cust_name, customer_name,
+           full_name, first_name, last_name, fname, lname, holder_name,
+           employer_nm]
+    pii_type: PERSON_NAME
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [nm, name]
+    pii_type: PERSON_NAME
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Date of birth ────────────────────────────────────────────────────────
+  # Only columns explicitly named as birth/dob get the DOB type from hints.
+  # Operational date columns (open_dt, txn_ts, etc.) are in safe_column_hints.
+  - hint: [dob, dob_dt, birth_date, birthdate, date_of_birth, birth_dt]
+    pii_type: DOB
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [dob]
+    pii_type: DOB
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Phone ────────────────────────────────────────────────────────────────
+  - hint: [mob_no, mob, phone, mobile, contact_no, alt_mob, branch_phone,
+           us_phone, cell, tel, telephone]
+    pii_type: PHONE
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [mob, phone, mobile, tel]
+    pii_type: PHONE
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Email ────────────────────────────────────────────────────────────────
+  - hint: [emailid, email, branch_email, mail]
+    pii_type: EMAIL
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [email, mail]
+    pii_type: EMAIL
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Address ──────────────────────────────────────────────────────────────
+  - hint: [addr_line1, addr_line2, addr, us_addr, address, street,
+           addr1, addr2, house_no]
+    pii_type: ADDRESS
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [addr, address]
+    pii_type: ADDRESS
+    tag: PII_HIGH
+    word_part: true
+
+  # ── PAN ──────────────────────────────────────────────────────────────────
+  - hint: [pan_no, pan, pan_number]
+    pii_type: PAN
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [pan]
+    pii_type: PAN
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Aadhaar ──────────────────────────────────────────────────────────────
+  - hint: [aadhaar_no, aadhaar, aadhar, uid_no, uid]
+    pii_type: AADHAAR
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [aadhaar, aadhar, uid]
+    pii_type: AADHAAR
+    tag: PII_HIGH
+    word_part: true
+
+  # ── SSN ──────────────────────────────────────────────────────────────────
+  - hint: [ssn, social_security, ssn_no]
+    pii_type: SSN
+    tag: PII_HIGH
+    word_part: false
+
+  - hint: [ssn]
+    pii_type: SSN
+    tag: PII_HIGH
+    word_part: true
+
+  # ── Card number ──────────────────────────────────────────────────────────
+  - hint: [card_no, card_number, cardno]
+    pii_type: CARD_NUMBER
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: false
+
+  - hint: [card_no]
+    pii_type: CARD_NUMBER
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  # ── Account number ───────────────────────────────────────────────────────
+  # Exact column-name matches only: "acct_type" and "acct_status" must NOT
+  # match here because word-part "acct" would fire on them.
+  # Use an explicit list of known account-number column names.
+  - hint: [account_no, account_number, acct_no, acct_num, linked_acct,
+           account_id]
+    pii_type: ACCOUNT_NUMBER
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: false
+
+  # ── IFSC ─────────────────────────────────────────────────────────────────
+  - hint: [ifsc, ifsc_code]
+    pii_type: IFSC
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: false
+
+  - hint: [ifsc]
+    pii_type: IFSC
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  # ── UPI ──────────────────────────────────────────────────────────────────
+  - hint: [upi, upi_id, vpa]
+    pii_type: UPI_ID
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: false
+
+  - hint: [upi, vpa]
+    pii_type: UPI_ID
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  # ── Money / financial amounts (word-part) ────────────────────────────────
+  # Covers: curr_bal, bal_after, od_limit_inr, credit_limit, outstanding_amt,
+  #         amt_requested_inr, sanctioned_amt_inr, declared_income_inr,
+  #         amount_inr, etc.
+  - hint: [bal, balance]
+    pii_type: BALANCE
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [amt, amount]
+    pii_type: AMOUNT
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [limit]
+    pii_type: CREDIT_LIMIT
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [income]
+    pii_type: INCOME
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [outstanding]
+    pii_type: OUTSTANDING
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [sanctioned]
+    pii_type: SANCTIONED_AMOUNT
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [credit_score, credit_limit]
+    pii_type: CREDIT_SCORE
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: false
+
+  - hint: [score]
+    pii_type: CREDIT_SCORE
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+  - hint: [inr]
+    pii_type: AMOUNT
+    tag: FINANCIAL_CONFIDENTIAL
+    word_part: true
+
+# ── 3. Regex detectors ───────────────────────────────────────────────────────
+regex_detectors:
+
+  # ── Card number (Luhn-validated) ─────────────────────────────────────────
+  - name: card_luhn
+    pii_type: CARD_NUMBER
+    tag: FINANCIAL_CONFIDENTIAL
+    validated: true
+    min_count: 1
+    pattern: '\b(?:\d[ -]?){12,18}\d\b'
+    require_luhn: true
+    below_threshold_tag: REVIEW
+
+  # ── PAN (India) ──────────────────────────────────────────────────────────
+  - name: pan
+    pii_type: PAN
+    tag: PII_HIGH
+    validated: true
+    min_count: 1
+    pattern: '\b[A-Z]{5}[0-9]{4}[A-Z]\b'
+    require_luhn: false
+
+  # ── Aadhaar grouped format ───────────────────────────────────────────────
+  # Unambiguous: 4-4-4 with spaces or dashes only.
+  # Verhoeff check not required (synthetic data intentionally fails it).
+  - name: aadhaar
+    pii_type: AADHAAR
+    tag: PII_HIGH
+    validated: true
+    min_count: 1
+    pattern: '\b\d{4}[ -]\d{4}[ -]\d{4}\b'
+    require_luhn: false
+
+  # ── Aadhaar bare (12 digits, no grouping) ────────────────────────────────
+  # NOT validated on its own. Only confirmed as Aadhaar when:
+  #   (a) a column hint also fires for AADHAAR, OR
+  #   (b) it appears in a free-text/JSON column alongside identity context.
+  # In any other case the tagger downgrades this to REVIEW.
+  # Once a value is claimed by card_luhn (Luhn-valid) or phone_in (91-prefix),
+  # this detector's hit for that value is suppressed by the overlap resolver.
+  - name: aadhaar_bare
+    pii_type: AADHAAR
+    tag: PII_HIGH
+    validated: false
+    min_count: 1
+    pattern: '\b\d{12}\b'
+    require_luhn: false
+    below_threshold_tag: REVIEW
+    exclude_if_luhn: true
+    exclude_if_phone: true
+
+  # ── SSN (USA) ────────────────────────────────────────────────────────────
+  - name: ssn
+    pii_type: SSN
+    tag: PII_HIGH
+    validated: true
+    min_count: 1
+    pattern: '\b(?!000|666)[0-9]{3}-(?!00)[0-9]{2}-(?!0000)[0-9]{4}\b'
+    require_luhn: false
+
+  # ── Indian mobile phone ──────────────────────────────────────────────────
+  # Formats: 10 digits starting 6-9 / +91 / 91 (bare) / 0091 / spaces-dashes.
+  # NOTE: 14-digit strings like account_no (10034845067429) must NOT match.
+  # The pattern uses \b word-boundary anchors and the leading digit 6-9 to
+  # exclude 14-digit account numbers that start with 1.
+  # 91 + 10-digit mobile (12 digits total) overlaps with Aadhaar bare;
+  # the overlap resolver flags both PHONE and AADHAAR in that case.
+  - name: phone_in
+    pii_type: PHONE
+    tag: PII_HIGH
+    validated: false
+    min_count: 1
+    pattern: '(?:(?:\+91|0091|91(?=\d{10}\b))[\s-]?)?(?<!\d)[6-9]\d{4}[\s-]?\d{5}(?!\d)'
+    require_luhn: false
+    below_threshold_tag: REVIEW
+
+  # ── US phone ─────────────────────────────────────────────────────────────
+  - name: phone_us
+    pii_type: PHONE
+    tag: PII_HIGH
+    validated: false
+    min_count: 1
+    pattern: '(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b'
+    require_luhn: false
+    below_threshold_tag: REVIEW
+
+  # ── Email ────────────────────────────────────────────────────────────────
+  - name: email
+    pii_type: EMAIL
+    tag: PII_HIGH
+    validated: false
+    min_count: 1
+    pattern: '\b[A-Za-z0-9._%+\-]+@[A-Za-z0-9.\-]+\.[A-Za-z]{2,}\b'
+    require_luhn: false
+    below_threshold_tag: REVIEW
+
+  # ── UPI ID ───────────────────────────────────────────────────────────────
+  - name: upi
+    pii_type: UPI_ID
+    tag: FINANCIAL_CONFIDENTIAL
+    validated: true
+    min_count: 1
+    pattern: '\b[\w.\-+]+@[a-zA-Z]{2,}\b'
+    require_luhn: false
+
+  # ── IFSC ─────────────────────────────────────────────────────────────────
+  - name: ifsc
+    pii_type: IFSC
+    tag: FINANCIAL_CONFIDENTIAL
+    validated: true
+    min_count: 1
+    pattern: '\b[A-Z]{4}0[A-Z0-9]{6}\b'
+    require_luhn: false
+
+  # ── Date of birth (free-text only) ───────────────────────────────────────
+  # This detector ONLY fires in free_text and json content_kind.
+  # In structured columns, DOB is determined solely by column-name hint.
+  # This prevents every date column from being tagged DOB.
+  - name: dob_freetext
+    pii_type: DOB
+    tag: PII_HIGH
+    validated: false
+    min_count: 1
+    freetext_only: true       # scanner reads this flag; skips structured columns
+    pattern: '\b(?:19|20)\d{2}-(?:0[1-9]|1[0-2])-(?:0[1-9]|[12]\d|3[01])\b|\b(?:0[1-9]|[12]\d|3[01])[/\-](?:0[1-9]|1[0-2])[/\-](?:19|20)\d{2}\b'
+    require_luhn: false
+    below_threshold_tag: REVIEW
+
+# ── 4. Tag priority (strictest wins) ─────────────────────────────────────────
+tag_priority:
+  PII_HIGH: 1
+  FINANCIAL_CONFIDENTIAL: 2
+  REVIEW: 3
+  NON_SENSITIVE: 4
+
+# ── 5. Overlap disambiguation rules ──────────────────────────────────────────
+# Applied per-value in regex_detector.py.
+overlap_rules:
+  # O1: 91-prefix → PHONE primary; Aadhaar still listed as secondary type
+  - condition: has_91_prefix
+    primary: PHONE
+    also_list: [AADHAAR]
+
+  # O2: Luhn-valid → CARD_NUMBER; suppress aadhaar_bare
+  - condition: luhn_valid
+    primary: CARD_NUMBER
+    also_list: []
+
+  # O3: grouped 4-4-4 format → unambiguous AADHAAR
+  - condition: aadhaar_grouped
+    primary: AADHAAR
+    also_list: []
+
+  # O4: bare 12 digits, no hint, no prefix → REVIEW; both listed
+  - condition: bare_12digit_no_hint
+    primary: null
+    tag: REVIEW
+    also_list: [AADHAAR, PHONE]
+
+  # O5: validated card or known account-number column → suppress Aadhaar/phone
+  #     secondary types (they were only listed because digit count matched)
+  - condition: validated_card_or_account
+    suppress_secondary: [AADHAAR, PHONE]
+    note: >
+      Once a value is confirmed as a card (Luhn) or the column is a known
+      account-number column, do not also report AADHAAR or PHONE for the
+      same value. The digit-count overlap is a false positive.
+
+  # O6: @ present but no UPI handle → EMAIL wins over UPI
+  - condition: has_at_no_upi_handle
+    primary: EMAIL
+    also_list: []
+
+# ── 6. Known UPI handles ─────────────────────────────────────────────────────
+upi_handles:
+  - saffronupi
+  - oksbi
+  - okaxis
+  - okhdfcbank
+  - okicici
+  - paytm
+  - ybl
+  - ibl
+  - axl
+  - upi
+
+# ── 7. Columns that are known account-number columns ─────────────────────────
+# Used by overlap rule O5: once a column is confirmed as an account-number
+# column (by hint), secondary AADHAAR/PHONE hits from digit-count overlap
+# are suppressed.
+account_number_columns:
+  - account_no
+  - linked_acct
+  - acct_no
+  - acct_num

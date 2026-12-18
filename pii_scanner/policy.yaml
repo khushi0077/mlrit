@@ -1,0 +1,257 @@
+# ─────────────────────────────────────────────────────────────────────────────
+# Masking policy  –  role × tag × pii_type → action
+# ─────────────────────────────────────────────────────────────────────────────
+# Actions:   REVEAL | PARTIAL | HASH | REDACT
+# Adding a new role requires only a new block here; no code changes.
+# format:    Python-style format string; {value} is substituted at SQL-gen time.
+# redact_as: literal SQL string returned instead of the column value.
+# ─────────────────────────────────────────────────────────────────────────────
+
+roles:
+  - name: Admin
+    db_role: role_admin          # PostgreSQL role / MySQL role name
+    db_schema: role_admin        # PostgreSQL schema  / MySQL database name
+    default_action: REVEAL       # for any tag/type not listed below
+
+  - name: Support
+    db_role: role_support
+    db_schema: role_support
+    default_action: REDACT
+    redact_as: "'[REDACTED]'"
+
+  - name: Analyst
+    db_role: role_analyst
+    db_schema: role_analyst
+    default_action: REDACT
+    redact_as: "'[REDACTED]'"
+
+  # Policy-only role: proves "new role = policy.yaml change, no code change".
+  # No login users map to it; views are still generated and testable.
+  # Auditor sees operational/NON_SENSITIVE columns and nothing else.
+  - name: Auditor
+    db_role: role_auditor
+    db_schema: role_auditor
+    default_action: REDACT
+    redact_as: "'[AUDIT]'"
+
+# ── Per-tag defaults (applied when no pii_type override matches) ──────────────
+tag_defaults:
+  REVIEW:
+    Admin:   REVEAL
+    Support: REDACT
+    Analyst: REDACT
+
+  NON_SENSITIVE:
+    Admin:   REVEAL
+    Support: REVEAL
+    Analyst: REVEAL
+    Auditor: REVEAL
+
+  FINANCIAL_CONFIDENTIAL:
+    Admin:   REVEAL
+    Support: PARTIAL          # partial format defined in pii_type_rules
+    Analyst: REDACT
+
+  PII_HIGH:
+    Admin:   REVEAL
+    Support: PARTIAL
+    Analyst: REDACT
+
+# ── Per-pii_type rules (override tag_defaults) ────────────────────────────────
+pii_type_rules:
+
+  CARD_NUMBER:
+    Support:
+      action: PARTIAL
+      # Keep first 4 and last 4 digits; mask middle 8
+      # SQL expression placeholder: {col} is replaced by the quoted column ref
+      format: partial_card     # resolved by generator
+    Analyst:
+      action: HASH
+
+  PERSON_NAME:
+    Support:
+      action: PARTIAL
+      format: partial_name     # first letter of each word + ***
+    Analyst:
+      action: REDACT
+      redact_as: "'[NAME]'"
+
+  PHONE:
+    Support:
+      action: PARTIAL
+      format: partial_phone    # last 4 digits visible, rest X'd
+    Analyst:
+      action: HASH
+
+  EMAIL:
+    Support:
+      action: PARTIAL
+      format: partial_email    # u***@domain.tld
+    Analyst:
+      action: HASH
+
+  PAN:
+    Support:
+      action: PARTIAL
+      format: partial_pan      # first 5 + last 1 visible
+    Analyst:
+      action: HASH
+
+  AADHAAR:
+    Support:
+      action: PARTIAL
+      format: partial_aadhaar  # last 4 visible: XXXX-XXXX-9012
+    Analyst:
+      action: HASH
+
+  SSN:
+    Support:
+      action: PARTIAL
+      format: partial_ssn      # last 4 visible: XXX-XX-4567
+    Analyst:
+      action: HASH
+
+  DOB:
+    Support:
+      action: PARTIAL
+      format: partial_dob      # year only
+    Analyst:
+      action: REDACT
+      redact_as: "'[DOB]'"
+
+  ADDRESS:
+    Support:
+      action: REDACT
+      redact_as: "'[ADDRESS]'"
+    Analyst:
+      action: REDACT
+      redact_as: "'[ADDRESS]'"
+
+  CUSTOMER_ID:
+    Support:
+      action: REVEAL           # needed for case lookup correlation
+    Analyst:
+      action: HASH             # stable join key
+
+  ACCOUNT_NUMBER:
+    Support:
+      action: REVEAL           # needed for case lookup correlation
+    Analyst:
+      action: HASH
+
+  BALANCE:
+    Support:
+      action: PARTIAL
+      format: balance_range    # <1L / 1-10L / 10-50L / >50L
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  AMOUNT:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  CREDIT_LIMIT:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  INCOME:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  OUTSTANDING:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  SANCTIONED_AMOUNT:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  CREDIT_SCORE:
+    Support:
+      action: PARTIAL
+      format: balance_range
+    Analyst:
+      action: REDACT
+      redact_as: "'[AMOUNT]'"
+
+  IFSC:
+    Support:
+      action: REVEAL           # bank branch code, not personal
+    Analyst:
+      action: REVEAL
+
+  UPI_ID:
+    Support:
+      action: PARTIAL
+      format: partial_upi      # XXXX@handle
+    Analyst:
+      action: HASH
+
+  TRANSACTION_ID:
+    Support:
+      action: REVEAL
+    Analyst:
+      action: REVEAL
+
+  CARD_EXPIRY:
+    Support:
+      action: REDACT
+      redact_as: "'XX/XXXX'"
+    Analyst:
+      action: REDACT
+      redact_as: "'XX/XXXX'"
+
+  DEMOGRAPHIC:
+    Support:
+      action: REDACT
+      redact_as: "'[REVIEW]'"
+    Analyst:
+      action: REDACT
+      redact_as: "'[REVIEW]'"
+
+  REFERENCE_NUMBER:
+    Support:
+      action: REDACT
+      redact_as: "'[REVIEW]'"
+    Analyst:
+      action: REDACT
+      redact_as: "'[REVIEW]'"
+
+# ── Free-text / JSON column policy ───────────────────────────────────────────
+# Columns with content_kind=free_text or json get special treatment.
+freetext_policy:
+  Admin:   REVEAL
+  Support: MASK_IN_PLACE   # regex-replace each detected PII type; on failure → REDACT_ALL
+  Analyst: REDACT_ALL      # whole field replaced with '[CONTENT REDACTED]'
+
+json_policy:
+  Admin:   REVEAL
+  Support: REDACT_ALL      # per-key masking in SQL is too fragile
+  Analyst: REDACT_ALL
+
+# ── Hash key location (never committed; loaded from .env) ────────────────────
+# PostgreSQL: stored in _masking.hmac_key table, restricted schema
+# MySQL: stored in saffron_masking.hmac_key table, restricted database
+hash_key_env_var: MASKING_HMAC_KEY

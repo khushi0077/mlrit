@@ -1,0 +1,28 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pii_scanner"
+version = "0.1.0"
+description = "BFSI-01 Phase 1 – automated PII scanner for PostgreSQL and MySQL"
+requires-python = ">=3.10"
+dependencies = [
+    "psycopg2-binary>=2.9",
+    "PyMySQL>=1.1",
+    "pyyaml>=6.0",
+    "python-dotenv>=1.0",
+    "click>=8.1",
+]
+
+[project.scripts]
+scan = "pii_scanner.cli:cli"
+
+[tool.setuptools.packages.find]
+where = ["."]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+markers = [
+    "integration: requires live PostgreSQL and MySQL with masking applied",
+]
