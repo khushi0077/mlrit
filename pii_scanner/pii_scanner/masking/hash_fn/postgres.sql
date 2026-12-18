@@ -10,6 +10,8 @@
 -- Normalisation matches MySQL exactly: lowercase, strip spaces/dashes.
 -- ─────────────────────────────────────────────────────────────────────────────
 
+CREATE EXTENSION IF NOT EXISTS pgcrypto WITH SCHEMA public;
+
 CREATE SCHEMA IF NOT EXISTS _masking;
 REVOKE ALL ON SCHEMA _masking FROM PUBLIC;
 

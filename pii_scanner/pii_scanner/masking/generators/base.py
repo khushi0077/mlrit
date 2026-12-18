@@ -13,6 +13,18 @@ from typing import Any
 
 from ..policy import MaskingAction, PolicyResolver
 
+PK_MAP: dict[str, str] = {
+    "accounts":                "account_no",
+    "branches":                "branch_code",
+    "cards":                   "CARD_REF",
+    "customers":               "customer_id",
+    "international_customers": "customer_id",
+    "kyc_records":             "kyc_id",
+    "loan_applications":       "app_id",
+    "support_tickets":         "ticket_id",
+    "transactions":            "txn_id",
+}
+
 
 @dataclass
 class CatalogEntry:

@@ -40,8 +40,8 @@ from .regex_detector import RegexDetector
 
 logger = logging.getLogger(__name__)
 
-# Tokenise text into lowercase words (ASCII + Unicode letters)
-_WORD_RE = re.compile(r'[^\W\d_]+', re.UNICODE)
+# Tokenise text into lowercase words, keeping Unicode combining marks (Indic scripts)
+_WORD_RE = re.compile(r'(?:[^\W\d_]|[\u0300-\u036F\u0900-\u0DFF])+', re.UNICODE)
 
 
 def _extract_json_strings(value: str) -> list[str]:
@@ -79,6 +79,20 @@ def _build_word_index(name_set: frozenset[str]) -> dict[str, list[str]]:
             if len(word) > 3:
                 idx[word].append(name)
     return dict(idx)
+
+
+def has_known_name(text: str, word_index: dict[str, list[str]]) -> bool:
+    """Return True iff *text* contains any full known name (word-boundary safe)."""
+    if not word_index or not text:
+        return False
+    text_lower = text.lower()
+    for word in set(_WORD_RE.findall(text_lower)):
+        if word not in word_index:
+            continue
+        for name in word_index[word]:
+            if re.search(rf'(?<![^\W\d_]){re.escape(name)}(?![^\W\d_])', text_lower):
+                return True
+    return False
 
 
 class FreeTextScanner:
@@ -134,20 +148,5 @@ class FreeTextScanner:
             return 0, len(leaf_strings)
 
         total = len(leaf_strings)
-        matches = 0
-        for text in leaf_strings:
-            text_lower = text.lower()
-            words = set(_WORD_RE.findall(text_lower))
-            found = False
-            for word in words:
-                if word not in self._word_index:
-                    continue
-                for name in self._word_index[word]:
-                    if name in text_lower:
-                        found = True
-                        break
-                if found:
-                    break
-            if found:
-                matches += 1
+        matches = sum(1 for text in leaf_strings if has_known_name(text, self._word_index))
         return matches, total

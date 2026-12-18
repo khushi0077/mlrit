@@ -9,6 +9,8 @@ from __future__ import annotations
 
 import logging
 import re
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
@@ -16,6 +18,7 @@ import psycopg2
 import pymysql
 import yaml
 
+from ..detectors.freetext import _build_word_index, has_known_name as _has_known_name
 from .freetext_mask import validate_patterns
 from .generators.base import CatalogEntry
 from .generators.mysql import MySQLSQLGenerator
@@ -31,7 +34,6 @@ _NAME_SOURCE_COLUMNS: list[tuple[str, str]] = [
     ("cards", "NAME_ON_CARD"),
     ("accounts", "nominee_nm"),
 ]
-_WORD_RE = re.compile(r"[^\W\d_]+", re.UNICODE)
 
 
 def _load_name_set_pg(conn) -> frozenset[str]:
@@ -44,6 +46,8 @@ def _load_name_set_pg(conn) -> frozenset[str]:
                     if v and len(v.strip()) > 1:
                         names.add(v.strip().lower())
         except Exception as exc:
+            if not getattr(conn, "autocommit", True):
+                conn.rollback()
             logger.debug("name source skip %s.%s: %s", tbl, col, exc)
     return frozenset(names)
 
@@ -58,28 +62,13 @@ def _load_name_set_mysql(conn) -> frozenset[str]:
                     if v and len(str(v).strip()) > 1:
                         names.add(str(v).strip().lower())
         except Exception as exc:
+            if not getattr(conn, "autocommit", True):
+                conn.rollback()
             logger.debug("name source skip %s.%s: %s", tbl, col, exc)
     return frozenset(names)
 
 
-def _build_word_index(name_set: frozenset[str]) -> dict[str, list[str]]:
-    from collections import defaultdict
-    idx: dict[str, list[str]] = defaultdict(list)
-    for name in name_set:
-        for word in _WORD_RE.findall(name):
-            if len(word) > 3:
-                idx[word].append(name)
-    return dict(idx)
-
-
-def _has_known_name(text: str, word_index: dict[str, list[str]]) -> bool:
-    text_lower = text.lower()
-    for word in set(_WORD_RE.findall(text_lower)):
-        if word in word_index:
-            for name in word_index[word]:
-                if name in text_lower:
-                    return True
-    return False
+# Name matching delegated to pii_scanner.detectors.freetext (_build_word_index / has_known_name)
 
 
 def _load_catalog(catalog_path: Path) -> list[CatalogEntry]:
@@ -97,6 +86,22 @@ def _load_catalog(catalog_path: Path) -> list[CatalogEntry]:
     ]
 
 
+@dataclass
+class ApplySummary:
+    """Structured summary of a masking apply run (zero secrets/PII)."""
+
+    database: str
+    dry_run: bool
+    statements_total: int
+    statements_executed: int
+    roles_configured: list[str]
+    tables_masked: list[str]
+    checksums_verified: bool
+    pre_checksums: dict[str, str] = field(default_factory=dict)
+    post_checksums: dict[str, str] = field(default_factory=dict)
+    duration_seconds: float = 0.0
+
+
 def _secrets(settings: dict[str, Any]) -> list[str]:
     """Every secret that must never appear in output, logs, or dry-run text."""
     candidates = [
@@ -104,11 +109,12 @@ def _secrets(settings: dict[str, Any]) -> list[str]:
         settings.get("pg_password", ""),
         settings.get("mysql_password", ""),
         settings.get("mysql_root_password", ""),
-        settings.get("role_admin_password", ""),
-        settings.get("role_support_password", ""),
-        settings.get("role_analyst_password", ""),
+        settings.get("ai_api_key", ""),
     ]
-    return [s for s in candidates if s and len(s) >= 6]
+    for k, v in settings.items():
+        if k.startswith("role_") and k.endswith("_password"):
+            candidates.append(v or "")
+    return [str(s) for s in candidates if s and len(str(s)) >= 6]
 
 
 def redact_secrets(text: str, secrets: list[str]) -> str:
@@ -141,7 +147,14 @@ def _mysql_checksum(conn, tables: list[str]) -> dict[str, str]:
     return checksums
 
 
-def _execute_pg(conn, stmts: list[str], dry_run: bool, secrets: list[str]) -> None:
+def _execute_pg(
+    conn,
+    stmts: list[str],
+    dry_run: bool,
+    secrets: list[str],
+    fail_on_error: bool = True,
+) -> int:
+    executed = 0
     for stmt in stmts:
         stmt = stmt.strip()
         if not stmt:
@@ -153,15 +166,30 @@ def _execute_pg(conn, stmts: list[str], dry_run: bool, secrets: list[str]) -> No
             with conn.cursor() as cur:
                 cur.execute(stmt)
             conn.commit()
+            executed += 1
         except Exception as exc:
             conn.rollback()
+            safe_stmt = redact_secrets(stmt[:120], secrets)
+            if fail_on_error:
+                logger.error("PG statement failed: %s — %s", safe_stmt, exc)
+                raise RuntimeError(
+                    f"PostgreSQL masking statement failed: {safe_stmt} — {exc}"
+                ) from exc
             logger.warning(
                 "PG statement failed (continuing): %s — %s",
-                redact_secrets(stmt[:120], secrets), exc,
+                safe_stmt, exc,
             )
+    return executed
 
 
-def _execute_mysql(conn, stmts: list[str], dry_run: bool, secrets: list[str]) -> None:
+def _execute_mysql(
+    conn,
+    stmts: list[str],
+    dry_run: bool,
+    secrets: list[str],
+    fail_on_error: bool = True,
+) -> int:
+    executed = 0
     for stmt in stmts:
         stmt = stmt.strip()
         if not stmt:
@@ -173,6 +201,7 @@ def _execute_mysql(conn, stmts: list[str], dry_run: bool, secrets: list[str]) ->
             with conn.cursor() as cur:
                 cur.execute(stmt)
             conn.commit()
+            executed += 1
         except Exception as exc:
             conn.rollback()
             # 1141 = "There is no such grant": the desired (revoked) state
@@ -181,10 +210,17 @@ def _execute_mysql(conn, stmts: list[str], dry_run: bool, secrets: list[str]) ->
                     and exc.args[0] == 1141:
                 logger.debug("grant already absent: %s", stmt[:60])
                 continue
+            safe_stmt = redact_secrets(stmt[:120], secrets)
+            if fail_on_error:
+                logger.error("MySQL statement failed: %s — %s", safe_stmt, exc)
+                raise RuntimeError(
+                    f"MySQL masking statement failed: {safe_stmt} — {exc}"
+                ) from exc
             logger.warning(
                 "MySQL statement failed (continuing): %s — %s",
-                redact_secrets(stmt[:120], secrets), exc,
+                safe_stmt, exc,
             )
+    return executed
 
 
 def _crosscheck_patterns(rules_path: Path) -> None:
@@ -314,7 +350,8 @@ def apply_postgres(
     policy: dict[str, Any],
     catalog_path: Path,
     dry_run: bool = False,
-) -> None:
+) -> ApplySummary:
+    t0 = time.perf_counter()
     catalog = _load_catalog(catalog_path)
     resolver = PolicyResolver(policy)
     _crosscheck_patterns(Path(__file__).parent.parent.parent / "rules.yaml")
@@ -331,40 +368,60 @@ def apply_postgres(
         password=settings["pg_password"],
     )
     conn.autocommit = False
-    tables = list({e.table for e in catalog})
+    tables = sorted({e.table for e in catalog})
+    pre: dict[str, str] = {}
+    post: dict[str, str] = {}
+    executed = 0
 
-    print("  Computing pre-apply checksums …")
-    pre = _pg_checksum(conn, tables)
+    try:
+        print("  Computing pre-apply checksums …")
+        pre = _pg_checksum(conn, tables)
 
-    stmts = gen.all_setup_statements()
-    print(f"  Executing {len(stmts)} statements (dry_run={dry_run}) …")
-    _execute_pg(conn, stmts, dry_run, secrets)
+        stmts = gen.all_setup_statements()
+        print(f"  Executing {len(stmts)} statements (dry_run={dry_run}) …")
+        executed += _execute_pg(conn, stmts, dry_run, secrets, fail_on_error=True)
 
-    if not dry_run:
-        # Populate name flags (requires Python name set + DB connection)
-        print("  Computing per-row name flags …")
-        name_set = _load_name_set_pg(conn)
-        conn_params = dict(
-            host=settings["pg_host"], port=settings["pg_port"],
-            dbname=settings["pg_db"], user=settings["pg_user"],
-            password=settings["pg_password"],
-        )
-        _populate_name_flags_pg(conn_params, catalog, name_set)
+        if not dry_run:
+            # Populate name flags (requires Python name set + DB connection)
+            print("  Computing per-row name flags …")
+            name_set = _load_name_set_pg(conn)
+            conn_params = dict(
+                host=settings["pg_host"], port=settings["pg_port"],
+                dbname=settings["pg_db"], user=settings["pg_user"],
+                password=settings["pg_password"],
+            )
+            _populate_name_flags_pg(conn_params, catalog, name_set)
 
-        # Create token-refresh triggers (run after populate_tokens)
-        trigger_stmts = gen.create_triggers()
-        _execute_pg(conn, trigger_stmts, dry_run=False, secrets=secrets)
+            # Create token-refresh triggers (run after populate_tokens)
+            trigger_stmts = gen.create_triggers()
+            executed += _execute_pg(
+                conn, trigger_stmts, dry_run=False, secrets=secrets, fail_on_error=True
+            )
 
-        print("  Verifying raw table checksums unchanged …")
-        post = _pg_checksum(conn, tables)
-        for t in tables:
-            if pre.get(t) != post.get(t):
-                raise RuntimeError(
-                    f"Checksum mismatch on table {t!r} after apply! "
-                    "Raw data may have been modified."
-                )
-        print("  ✓ All raw table checksums match.")
-    conn.close()
+            print("  Verifying raw table checksums unchanged …")
+            post = _pg_checksum(conn, tables)
+            for t in tables:
+                if pre.get(t) != post.get(t):
+                    raise RuntimeError(
+                        f"Checksum mismatch on table {t!r} after apply! "
+                        "Raw data may have been modified."
+                    )
+            print("  ✓ All raw table checksums match.")
+    finally:
+        conn.close()
+
+    return ApplySummary(
+        database="postgres",
+        dry_run=dry_run,
+        statements_total=len(stmts),
+        statements_executed=executed,
+        roles_configured=resolver.role_names(),
+        tables_masked=tables,
+        checksums_verified=(not dry_run),
+        pre_checksums=pre,
+        post_checksums=post,
+        duration_seconds=round(time.perf_counter() - t0, 3),
+    )
 
 
 def apply_mysql(
@@ -372,7 +429,8 @@ def apply_mysql(
     policy: dict[str, Any],
     catalog_path: Path,
     dry_run: bool = False,
-) -> None:
+) -> ApplySummary:
+    t0 = time.perf_counter()
     catalog = _load_catalog(catalog_path)
     resolver = PolicyResolver(policy)
     _crosscheck_patterns(Path(__file__).parent.parent.parent / "rules.yaml")
@@ -389,25 +447,43 @@ def apply_mysql(
         user="root", password=settings["mysql_root_password"],
         charset="utf8mb4", autocommit=False,
     )
-    tables = list({e.table for e in catalog})
+    tables = sorted({e.table for e in catalog})
+    pre: dict[str, str] = {}
+    post: dict[str, str] = {}
+    executed = 0
 
-    print("  Computing pre-apply checksums …")
-    pre = _mysql_checksum(conn, tables)
+    try:
+        print("  Computing pre-apply checksums …")
+        pre = _mysql_checksum(conn, tables)
 
-    stmts = gen.all_setup_statements()
-    print(f"  Executing {len(stmts)} statements (dry_run={dry_run}) …")
-    _execute_mysql(conn, stmts, dry_run, secrets)
+        stmts = gen.all_setup_statements()
+        print(f"  Executing {len(stmts)} statements (dry_run={dry_run}) …")
+        executed += _execute_mysql(conn, stmts, dry_run, secrets, fail_on_error=True)
 
-    if not dry_run:
-        # Populate name flags
-        print("  Computing per-row name flags …")
-        name_set = _load_name_set_mysql(conn)
-        _populate_name_flags_mysql(conn, catalog, name_set)
+        if not dry_run:
+            # Populate name flags
+            print("  Computing per-row name flags …")
+            name_set = _load_name_set_mysql(conn)
+            _populate_name_flags_mysql(conn, catalog, name_set)
 
-        print("  Verifying raw table checksums unchanged …")
-        post = _mysql_checksum(conn, tables)
-        for t in tables:
-            if pre.get(t) != post.get(t):
-                raise RuntimeError(f"Checksum mismatch on table {t!r} after apply!")
-        print("  ✓ All raw table checksums match.")
-    conn.close()
+            print("  Verifying raw table checksums unchanged …")
+            post = _mysql_checksum(conn, tables)
+            for t in tables:
+                if pre.get(t) != post.get(t):
+                    raise RuntimeError(f"Checksum mismatch on table {t!r} after apply!")
+            print("  ✓ All raw table checksums match.")
+    finally:
+        conn.close()
+
+    return ApplySummary(
+        database="mysql",
+        dry_run=dry_run,
+        statements_total=len(stmts),
+        statements_executed=executed,
+        roles_configured=resolver.role_names(),
+        tables_masked=tables,
+        checksums_verified=(not dry_run),
+        pre_checksums=pre,
+        post_checksums=post,
+        duration_seconds=round(time.perf_counter() - t0, 3),
+    )

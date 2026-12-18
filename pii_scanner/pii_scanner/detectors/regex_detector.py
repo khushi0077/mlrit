@@ -71,10 +71,14 @@ def _resolve_overlaps(
     """
     upi_handles: list[str] = rules.get("upi_handles", [])
 
-    # O2: Luhn-valid card → suppress aadhaar_bare; it's a card, not Aadhaar
+    # O2: Luhn-valid card → suppress aadhaar_bare; and if the whole value is
+    # a single card number (not mixed free text), suppress digit-coincident AADHAAR/PHONE.
     if raw_matches.get("card_luhn"):
         raw_matches.pop("aadhaar_bare", None)
-        raw_matches.pop("aadhaar", None)
+        if _strip_separators(value.strip()).isdigit():
+            raw_matches.pop("aadhaar", None)
+            raw_matches.pop("phone_in", None)
+            raw_matches.pop("phone_us", None)
 
     # O3: grouped Aadhaar → suppress bare match (redundant with O3 grouped)
     if raw_matches.get("aadhaar") and _is_aadhaar_grouped(value):
@@ -134,6 +138,7 @@ class RegexDetector:
                     continue
                 value = str(raw_value)
 
+                raw_matches: dict[str, bool] = {}
                 for det in self._detectors:
                     name = det["name"]
 
@@ -148,16 +153,18 @@ class RegexDetector:
                         continue
 
                     if det.get("require_luhn"):
-                        candidates = re.findall(r'\d[\d \-]{10,17}\d', value)
+                        candidates = re.findall(r'\b(?:\d[ -]?){12,18}\d\b', value)
                         if not any(luhn_check(_strip_separators(c)) for c in candidates):
                             continue
 
-                    raw_matches: dict[str, bool] = {name: True}
+                    raw_matches[name] = True
+
+                if raw_matches:
                     resolved = _resolve_overlaps(
                         value, raw_matches, self._rules, is_account_col
                     )
-                    if name in resolved:
-                        counts[name][0] += 1
+                    for matched_name in resolved:
+                        counts[matched_name][0] += 1
 
         hits: list[DetectorHit] = []
         for det in self._detectors:

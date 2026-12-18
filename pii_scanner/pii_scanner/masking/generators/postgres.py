@@ -13,28 +13,18 @@ Execution order enforced by all_setup_statements():
 
 from __future__ import annotations
 
-import csv
 import logging
 import re
 from pathlib import Path
 from typing import Any
 
+from ...config import get_role_password, load_user_roster
 from ..freetext_mask import SQL_MASKABLE_TYPES, build_pg_mask_expression
-from .base import AbstractSQLGenerator, CatalogEntry
+from .base import AbstractSQLGenerator, CatalogEntry, PK_MAP
 
 logger = logging.getLogger(__name__)
 
-_PK_MAP: dict[str, str] = {
-    "accounts":               "account_no",
-    "branches":               "branch_code",
-    "cards":                  "CARD_REF",
-    "customers":              "customer_id",
-    "international_customers":"customer_id",
-    "kyc_records":            "kyc_id",
-    "loan_applications":      "app_id",
-    "support_tickets":        "ticket_id",
-    "transactions":           "txn_id",
-}
+_PK_MAP: dict[str, str] = PK_MAP
 
 
 def _q(n: str) -> str:
@@ -120,13 +110,7 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
         self._hash_targets: list[CatalogEntry] = self._compute_hash_targets()
 
     def _load_users(self) -> list[dict[str, str]]:
-        p = (Path(__file__).parents[4]
-             / "B1_Smart_Data_Masking_PII" / "data" / "users.csv")
-        if not p.exists():
-            logger.warning("users.csv not found at %s", p)
-            return []
-        with open(p, newline="", encoding="utf-8") as fh:
-            return list(csv.DictReader(fh))
+        return load_user_roster()
 
     def _compute_hash_targets(self) -> list[CatalogEntry]:
         targets: list[CatalogEntry] = []
@@ -174,7 +158,284 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
         # Fallback functions: views reference these, so they must exist here
         # (before generate_views is called)
         stmts += self._fallback_functions()
+        # Break-glass tables and SECURITY DEFINER enforcement functions
+        stmts += self._setup_break_glass()
         return stmts
+
+    def _setup_break_glass(self) -> list[str]:
+        """Create DB-enforced break-glass request/grant tables and functions."""
+        return [
+            """
+            CREATE TABLE IF NOT EXISTS _masking.break_glass_requests (
+                request_id      TEXT PRIMARY KEY,
+                requesting_user TEXT NOT NULL,
+                database_id     TEXT NOT NULL,
+                table_name      TEXT NOT NULL,
+                column_name     TEXT NOT NULL,
+                justification   TEXT NOT NULL CHECK (char_length(btrim(justification)) >= 10),
+                status          TEXT NOT NULL CHECK (status IN ('PENDING', 'APPROVED', 'REJECTED')),
+                requested_at    TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                decided_by      TEXT,
+                decided_at      TIMESTAMPTZ,
+                decision_note   TEXT,
+                CONSTRAINT chk_bg_req_no_self CHECK (decided_by IS NULL OR decided_by <> requesting_user)
+            )
+            """,
+            "REVOKE ALL ON _masking.break_glass_requests FROM PUBLIC",
+            """
+            CREATE TABLE IF NOT EXISTS _masking.break_glass_grants (
+                grant_id        TEXT PRIMARY KEY,
+                request_id      TEXT NOT NULL UNIQUE REFERENCES _masking.break_glass_requests(request_id),
+                requesting_user TEXT NOT NULL,
+                approving_admin TEXT NOT NULL,
+                database_id     TEXT NOT NULL,
+                table_name      TEXT NOT NULL,
+                column_name     TEXT NOT NULL,
+                justification   TEXT NOT NULL,
+                created_at      TIMESTAMPTZ NOT NULL DEFAULT clock_timestamp(),
+                expires_at      TIMESTAMPTZ NOT NULL,
+                grant_status    TEXT NOT NULL CHECK (grant_status IN ('ACTIVE', 'EXPIRED', 'REVOKED')),
+                revoked_by      TEXT,
+                revoked_at      TIMESTAMPTZ,
+                CONSTRAINT chk_bg_grant_no_self CHECK (approving_admin <> requesting_user),
+                CONSTRAINT chk_bg_grant_window CHECK (expires_at > created_at)
+            )
+            """,
+            """
+            CREATE INDEX IF NOT EXISTS ix_bg_grants_active
+            ON _masking.break_glass_grants (requesting_user, table_name, column_name, grant_status, expires_at)
+            """,
+            "REVOKE ALL ON _masking.break_glass_grants FROM PUBLIC",
+            # Read-only STABLE view helper in public (security_barrier checks caller ACL;
+            # derives identity strictly from session_user inside SECURITY DEFINER)
+            """
+            CREATE OR REPLACE FUNCTION public.bg_view_active(p_tbl TEXT, p_col TEXT)
+            RETURNS BOOLEAN LANGUAGE sql STABLE SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+                SELECT EXISTS (
+                    SELECT 1 FROM _masking.break_glass_grants
+                    WHERE requesting_user = session_user
+                      AND table_name = p_tbl
+                      AND column_name = p_col
+                      AND grant_status = 'ACTIVE'
+                      AND revoked_at IS NULL
+                      AND expires_at > clock_timestamp()
+                );
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_view_active(TEXT, TEXT) FROM PUBLIC",
+            # Support request submission (identity + PENDING status enforced inside DB)
+            """
+            CREATE OR REPLACE FUNCTION public.bg_submit_request(
+                p_req_id TEXT, p_db TEXT, p_tbl TEXT, p_col TEXT, p_just TEXT
+            ) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            BEGIN
+                IF NOT pg_has_role(session_user, 'role_support', 'MEMBER') THEN
+                    RAISE EXCEPTION 'Only Support users may submit break-glass requests.';
+                END IF;
+                IF char_length(btrim(COALESCE(p_just, ''))) < 10 THEN
+                    RAISE EXCEPTION 'Mandatory business justification must be at least 10 characters.';
+                END IF;
+                INSERT INTO _masking.break_glass_requests
+                    (request_id, requesting_user, database_id, table_name, column_name,
+                     justification, status, requested_at)
+                VALUES
+                    (p_req_id, session_user, p_db, p_tbl, p_col,
+                     btrim(p_just), 'PENDING', clock_timestamp());
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_submit_request(TEXT,TEXT,TEXT,TEXT,TEXT) FROM PUBLIC",
+            # Admin approve / reject (enforces Admin role + approver != requester)
+            """
+            CREATE OR REPLACE FUNCTION public.bg_decide_request(
+                p_req_id TEXT, p_approve BOOLEAN, p_dur_mins INTEGER,
+                p_note TEXT, p_grant_id TEXT
+            ) RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            DECLARE
+                v_req RECORD;
+                v_now TIMESTAMPTZ := clock_timestamp();
+            BEGIN
+                IF NOT pg_has_role(session_user, 'role_admin', 'MEMBER') THEN
+                    RAISE EXCEPTION 'Only Admin users may decide break-glass requests.';
+                END IF;
+                SELECT * INTO v_req FROM _masking.break_glass_requests
+                WHERE request_id = p_req_id FOR UPDATE;
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Break-glass request not found: %', p_req_id;
+                END IF;
+                IF v_req.status <> 'PENDING' THEN
+                    RAISE EXCEPTION 'Break-glass request % is already %', p_req_id, v_req.status;
+                END IF;
+                IF v_req.requesting_user = session_user THEN
+                    RAISE EXCEPTION 'Self-approval of break-glass requests is prohibited.';
+                END IF;
+                UPDATE _masking.break_glass_requests
+                SET status = CASE WHEN p_approve THEN 'APPROVED' ELSE 'REJECTED' END,
+                    decided_by = session_user,
+                    decided_at = v_now,
+                    decision_note = NULLIF(btrim(COALESCE(p_note, '')), '')
+                WHERE request_id = p_req_id;
+                IF p_approve THEN
+                    IF p_dur_mins IS NULL OR p_dur_mins < 1 OR p_dur_mins > 240 THEN
+                        RAISE EXCEPTION 'Permitted break-glass duration must be between 1 and 240 minutes.';
+                    END IF;
+                    INSERT INTO _masking.break_glass_grants
+                        (grant_id, request_id, requesting_user, approving_admin, database_id,
+                         table_name, column_name, justification, created_at, expires_at, grant_status)
+                    VALUES
+                        (p_grant_id, v_req.request_id, v_req.requesting_user, session_user,
+                         v_req.database_id, v_req.table_name, v_req.column_name,
+                         v_req.justification, v_now,
+                         v_now + make_interval(mins => p_dur_mins), 'ACTIVE');
+                END IF;
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_decide_request(TEXT,BOOLEAN,INTEGER,TEXT,TEXT) FROM PUBLIC",
+            # Admin immediate grant revocation
+            """
+            CREATE OR REPLACE FUNCTION public.bg_revoke_grant(p_grant_id TEXT)
+            RETURNS VOID LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            BEGIN
+                IF NOT pg_has_role(session_user, 'role_admin', 'MEMBER') THEN
+                    RAISE EXCEPTION 'Only Admin users may revoke break-glass grants.';
+                END IF;
+                UPDATE _masking.break_glass_grants
+                SET grant_status = 'REVOKED',
+                    revoked_by = session_user,
+                    revoked_at = clock_timestamp()
+                WHERE grant_id = p_grant_id AND grant_status = 'ACTIVE';
+                IF NOT FOUND THEN
+                    RAISE EXCEPTION 'Active break-glass grant not found: %', p_grant_id;
+                END IF;
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_revoke_grant(TEXT) FROM PUBLIC",
+            # Sync expired grants
+            """
+            CREATE OR REPLACE FUNCTION public.bg_sync_expired_grants()
+            RETURNS TABLE (
+                grant_id TEXT, request_id TEXT, requesting_user TEXT, approving_admin TEXT,
+                database_id TEXT, table_name TEXT, column_name TEXT, justification TEXT,
+                created_at TIMESTAMPTZ, expires_at TIMESTAMPTZ, grant_status TEXT,
+                revoked_by TEXT, revoked_at TIMESTAMPTZ
+            ) LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            BEGIN
+                RETURN QUERY
+                UPDATE _masking.break_glass_grants g
+                SET grant_status = 'EXPIRED'
+                WHERE g.grant_status = 'ACTIVE' AND g.expires_at <= clock_timestamp()
+                RETURNING g.grant_id, g.request_id, g.requesting_user, g.approving_admin,
+                          g.database_id, g.table_name, g.column_name, g.justification,
+                          g.created_at, g.expires_at, g.grant_status, g.revoked_by, g.revoked_at;
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_sync_expired_grants() FROM PUBLIC",
+            # Scoped request reader
+            """
+            CREATE OR REPLACE FUNCTION public.bg_list_requests(
+                p_user TEXT, p_status TEXT, p_limit INTEGER
+            ) RETURNS TABLE (
+                request_id TEXT, requesting_user TEXT, database_id TEXT, table_name TEXT,
+                column_name TEXT, justification TEXT, status TEXT, requested_at TIMESTAMPTZ,
+                decided_by TEXT, decided_at TIMESTAMPTZ, decision_note TEXT
+            ) LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            DECLARE
+                v_filter_user TEXT := p_user;
+            BEGIN
+                IF NOT (
+                    pg_has_role(session_user, 'role_admin', 'MEMBER')
+                    OR pg_has_role(session_user, 'role_auditor', 'MEMBER')
+                ) THEN
+                    v_filter_user := session_user;
+                END IF;
+                RETURN QUERY
+                SELECT r.request_id, r.requesting_user, r.database_id, r.table_name,
+                       r.column_name, r.justification, r.status, r.requested_at,
+                       r.decided_by, r.decided_at, r.decision_note
+                FROM _masking.break_glass_requests r
+                WHERE (v_filter_user IS NULL OR r.requesting_user = v_filter_user)
+                  AND (p_status IS NULL OR r.status = p_status)
+                ORDER BY r.requested_at DESC
+                LIMIT GREATEST(1, COALESCE(p_limit, 100));
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_list_requests(TEXT,TEXT,INTEGER) FROM PUBLIC",
+            # Scoped grant reader
+            """
+            CREATE OR REPLACE FUNCTION public.bg_list_grants(
+                p_user TEXT, p_status TEXT, p_limit INTEGER
+            ) RETURNS TABLE (
+                grant_id TEXT, request_id TEXT, requesting_user TEXT, approving_admin TEXT,
+                database_id TEXT, table_name TEXT, column_name TEXT, justification TEXT,
+                created_at TIMESTAMPTZ, expires_at TIMESTAMPTZ, grant_status TEXT,
+                revoked_by TEXT, revoked_at TIMESTAMPTZ
+            ) LANGUAGE plpgsql SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            DECLARE
+                v_filter_user TEXT := p_user;
+            BEGIN
+                UPDATE _masking.break_glass_grants g
+                SET grant_status = 'EXPIRED'
+                WHERE g.grant_status = 'ACTIVE' AND g.expires_at <= clock_timestamp();
+
+                IF NOT (
+                    pg_has_role(session_user, 'role_admin', 'MEMBER')
+                    OR pg_has_role(session_user, 'role_auditor', 'MEMBER')
+                ) THEN
+                    v_filter_user := session_user;
+                END IF;
+                RETURN QUERY
+                SELECT g.grant_id, g.request_id, g.requesting_user, g.approving_admin,
+                       g.database_id, g.table_name, g.column_name, g.justification,
+                       g.created_at, g.expires_at, g.grant_status, g.revoked_by, g.revoked_at
+                FROM _masking.break_glass_grants g
+                WHERE (v_filter_user IS NULL OR g.requesting_user = v_filter_user)
+                  AND (p_status IS NULL OR g.grant_status = p_status)
+                ORDER BY g.created_at DESC
+                LIMIT GREATEST(1, COALESCE(p_limit, 100));
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_list_grants(TEXT,TEXT,INTEGER) FROM PUBLIC",
+            # Active check helper for CLI UI
+            """
+            CREATE OR REPLACE FUNCTION public.bg_is_active_for(
+                p_user TEXT, p_tbl TEXT, p_col TEXT
+            ) RETURNS BOOLEAN LANGUAGE plpgsql STABLE SECURITY DEFINER
+            SET search_path = _masking, pg_catalog AS $$
+            DECLARE
+                v_user TEXT := p_user;
+            BEGIN
+                IF NOT (
+                    pg_has_role(session_user, 'role_admin', 'MEMBER')
+                    OR pg_has_role(session_user, 'role_auditor', 'MEMBER')
+                ) THEN
+                    v_user := session_user;
+                END IF;
+                RETURN EXISTS (
+                    SELECT 1 FROM _masking.break_glass_grants
+                    WHERE requesting_user = v_user
+                      AND table_name = p_tbl
+                      AND column_name = p_col
+                      AND grant_status = 'ACTIVE'
+                      AND revoked_at IS NULL
+                      AND expires_at > clock_timestamp()
+                );
+            END;
+            $$
+            """,
+            "REVOKE ALL ON FUNCTION public.bg_is_active_for(TEXT,TEXT,TEXT) FROM PUBLIC",
+        ]
 
     def _fallback_functions(self) -> list[str]:
         """Per-column SECURITY DEFINER fallback for rows missing from token-map.
@@ -207,35 +468,34 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
     def setup_roles(self) -> list[str]:
         stmts: list[str] = []
         s = self._settings
-        for rc in self._policy._policy.get("roles", []):
+        roles = self._policy._policy.get("roles", [])
+        role_cfg_by_name = {rc["name"]: rc for rc in roles}
+        for rc in roles:
             role = rc["db_role"]
             stmts.append(
                 f"DO $$ BEGIN IF NOT EXISTS "
                 f"(SELECT 1 FROM pg_roles WHERE rolname='{role}') "
                 f"THEN CREATE ROLE {_q(role)} NOLOGIN; END IF; END $$"
             )
-        pw = {
-            "Admin":   s.get("role_admin_password",   "admin_demo_pass"),
-            "Support": s.get("role_support_password", "support_demo_pass"),
-            "Analyst": s.get("role_analyst_password", "analyst_demo_pass"),
-        }
-        rmap = {"Admin":"role_admin","Support":"role_support","Analyst":"role_analyst"}
         for user in self._users:
             uname = user["username"]
             rs = user["role"]
-            db_role = rmap.get(rs)
-            if db_role is None:
+            rc = role_cfg_by_name.get(rs)
+            if rc is None:
                 continue
+            db_role = rc["db_role"]
+            db_schema = rc["db_schema"]
+            pw = get_role_password(s, rs).replace("'", "''")
             stmts.append(
                 f"DO $$ BEGIN IF NOT EXISTS "
                 f"(SELECT 1 FROM pg_roles WHERE rolname='{uname}') "
-                f"THEN CREATE USER {_q(uname)} WITH PASSWORD '{pw.get(rs,'x')}' "
+                f"THEN CREATE USER {_q(uname)} WITH PASSWORD '{pw}' "
                 f"NOINHERIT; END IF; END $$"
             )
             stmts.append(f"GRANT {_q(db_role)} TO {_q(uname)}")
             stmts.append(
                 f"ALTER ROLE {_q(uname)} SET search_path = "
-                f"{_q('role_'+rs.lower())}, public"
+                f"{_q(db_schema)}, public"
             )
         return stmts
 
@@ -272,6 +532,20 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
         return stmts
 
     def _col_expr(self, role: str, entry: CatalogEntry) -> str:
+        expr = self._base_col_expr(role, entry)
+        if role == "Support":
+            action = self._policy.resolve(
+                role, entry.tag, entry.pii_types, entry.content_kind
+            )
+            if action.action != "REVEAL":
+                col = _q(entry.column)
+                return (
+                    f"CASE WHEN (SELECT public.bg_view_active('{entry.table}','{entry.column}')) "
+                    f"THEN ({col})::text ELSE ({expr})::text END"
+                )
+        return expr
+
+    def _base_col_expr(self, role: str, entry: CatalogEntry) -> str:
         col = _q(entry.column)
         cast = "text"
         action = self._policy.resolve(
@@ -306,7 +580,7 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
             pk = _PK_MAP.get(entry.table)
             if not maskable:
                 return f"'[CONTENT REDACTED]'::{cast}"
-            masked_expr = build_pg_mask_expression(col, maskable)
+            masked_expr = build_pg_mask_expression(f"({col})::text", maskable)
             if "PERSON_NAME" in entry.pii_types and pk is not None:
                 # Redact when flag=TRUE or missing (safe default for new rows)
                 return (
@@ -327,7 +601,7 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
                 return f"({_balance_range_pg(col)})"
             fn = _FMT.get(fmt)
             if fn:
-                return f"({fn(col)})"
+                return f"({fn(f'({col})::text')})"
 
         return f"'[REDACTED]'::{cast}"
 
@@ -356,6 +630,57 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
                 for entry in self._hash_targets:
                     fb = f"public.tok_fb_{_tok_name(entry.table, entry.column)}"
                     stmts.append(f"GRANT EXECUTE ON FUNCTION {fb}(text) TO {_q(p)}")
+            if role == "Support":
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_view_active(TEXT,TEXT) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_submit_request(TEXT,TEXT,TEXT,TEXT,TEXT) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_requests(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_grants(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_sync_expired_grants() TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_is_active_for(TEXT,TEXT,TEXT) TO {_q(p)}"
+                )
+            elif role == "Admin":
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_decide_request(TEXT,BOOLEAN,INTEGER,TEXT,TEXT) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_revoke_grant(TEXT) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_requests(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_grants(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_sync_expired_grants() TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_is_active_for(TEXT,TEXT,TEXT) TO {_q(p)}"
+                )
+            elif role == "Auditor":
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_requests(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_list_grants(TEXT,TEXT,INTEGER) TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_sync_expired_grants() TO {_q(p)}"
+                )
+                stmts.append(
+                    f"GRANT EXECUTE ON FUNCTION public.bg_is_active_for(TEXT,TEXT,TEXT) TO {_q(p)}"
+                )
         return stmts
 
     def revoke_raw_access(self) -> list[str]:
@@ -442,15 +767,13 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
 
     def teardown(self) -> list[str]:
         stmts: list[str] = []
-        for user in self._users:
-            stmts.append(f"DROP USER IF EXISTS {_q(user['username'])}")
+        # 1. Drop role views & schemas first
         for rc in self._policy._policy.get("roles", []):
-            schema, db_role = rc["db_schema"], rc["db_role"]
+            schema = rc["db_schema"]
             for t in self._tables:
                 stmts.append(f"DROP VIEW IF EXISTS {_q(schema)}.{_q(t)} CASCADE")
             stmts.append(f"DROP SCHEMA IF EXISTS {_q(schema)} CASCADE")
-            stmts.append(f"DROP ROLE IF EXISTS {_q(db_role)}")
-        # Triggers and trigger functions
+        # 2. Triggers and trigger functions
         by_table: dict[str, bool] = {}
         for e in self._hash_targets:
             by_table.setdefault(e.table, True)
@@ -460,14 +783,50 @@ class PostgresSQLGenerator(AbstractSQLGenerator):
             stmts.append(
                 f"DROP FUNCTION IF EXISTS _masking.trg_tokens_{table.lower()}() CASCADE"
             )
-        # Fallback functions
+        # 3. Fallback & break-glass functions
         for entry in self._hash_targets:
             fb = f"public.tok_fb_{_tok_name(entry.table, entry.column)}"
             stmts.append(f"DROP FUNCTION IF EXISTS {fb}(text) CASCADE")
+        for fn_sig in (
+            "public.bg_submit_request(TEXT,TEXT,TEXT,TEXT,TEXT)",
+            "public.bg_decide_request(TEXT,BOOLEAN,INTEGER,TEXT,TEXT)",
+            "public.bg_revoke_grant(TEXT)",
+            "public.bg_sync_expired_grants()",
+            "public.bg_list_requests(TEXT,TEXT,INTEGER)",
+            "public.bg_list_grants(TEXT,TEXT,INTEGER)",
+            "public.bg_is_active_for(TEXT,TEXT,TEXT)",
+            "public.bg_view_active(TEXT,TEXT)",
+            "_masking.is_break_glass_active(TEXT,TEXT)",
+        ):
+            stmts.append(f"DROP FUNCTION IF EXISTS {fn_sig} CASCADE")
+        stmts.append("DROP TABLE IF EXISTS _masking.break_glass_grants CASCADE")
+        stmts.append("DROP TABLE IF EXISTS _masking.break_glass_requests CASCADE")
         stmts.append("DROP TABLE IF EXISTS _masking.name_flags CASCADE")
         stmts.append("DROP TABLE IF EXISTS _masking.tokens CASCADE")
         stmts.append("DROP FUNCTION IF EXISTS _masking.hmac_token(text) CASCADE")
         stmts.append("DROP FUNCTION IF EXISTS _masking.set_key(text) CASCADE")
         stmts.append("DROP TABLE IF EXISTS _masking.hmac_key CASCADE")
         stmts.append("DROP SCHEMA IF EXISTS _masking CASCADE")
+        # 4. Revoke remaining public / _saffron_sec grants before dropping roles/users
+        principals = [rc["db_role"] for rc in self._policy._policy.get("roles", [])] + [
+            u["username"] for u in self._users
+        ]
+        for p in principals:
+            stmts.append(
+                f"DO $$ BEGIN "
+                f"IF EXISTS (SELECT 1 FROM pg_roles WHERE rolname='{p}') THEN "
+                f"REVOKE ALL ON SCHEMA public FROM {_q(p)}; "
+                f"REVOKE ALL ON ALL TABLES IN SCHEMA public FROM {_q(p)}; "
+                f"REVOKE ALL ON ALL FUNCTIONS IN SCHEMA public FROM {_q(p)}; "
+                f"IF EXISTS (SELECT 1 FROM information_schema.schemata WHERE schema_name='_saffron_sec') THEN "
+                f"REVOKE ALL ON ALL TABLES IN SCHEMA _saffron_sec FROM {_q(p)}; "
+                f"REVOKE ALL ON SCHEMA _saffron_sec FROM {_q(p)}; "
+                f"END IF; "
+                f"END IF; END $$"
+            )
+        # 5. Drop users & roles last
+        for user in self._users:
+            stmts.append(f"DROP USER IF EXISTS {_q(user['username'])}")
+        for rc in self._policy._policy.get("roles", []):
+            stmts.append(f"DROP ROLE IF EXISTS {_q(rc['db_role'])}")
         return stmts

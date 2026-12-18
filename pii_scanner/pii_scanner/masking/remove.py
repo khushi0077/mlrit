@@ -46,7 +46,7 @@ def remove_postgres(
     )
     conn.autocommit = False
     print(f"  Removing PostgreSQL masking ({len(stmts)} statements) …")
-    _execute_pg(conn, stmts, dry_run=False, secrets=_secrets(settings))
+    _execute_pg(conn, stmts, dry_run=False, secrets=_secrets(settings), fail_on_error=False)
     conn.close()
     print("  ✓ PostgreSQL masking removed.")
 
@@ -75,6 +75,6 @@ def remove_mysql(
         charset="utf8mb4", autocommit=False,
     )
     print(f"  Removing MySQL masking ({len(stmts)} statements) …")
-    _execute_mysql(conn, stmts, dry_run=False, secrets=_secrets(settings))
+    _execute_mysql(conn, stmts, dry_run=False, secrets=_secrets(settings), fail_on_error=False)
     conn.close()
     print("  ✓ MySQL masking removed.")

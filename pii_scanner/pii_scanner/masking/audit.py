@@ -17,6 +17,8 @@ Output is counts per role, column and type.  Raw values are never printed.
 from __future__ import annotations
 
 import logging
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Iterator
 
@@ -244,6 +246,8 @@ def _load_name_set_pg(conn) -> frozenset[str]:
                     if v and len(v.strip()) > 1:
                         names.add(v.strip().lower())
         except Exception as exc:  # pragma: no cover - column may be absent
+            if not getattr(conn, "autocommit", True):
+                conn.rollback()
             logger.debug("name source skipped %s.%s: %s", table, column, exc)
     return frozenset(names)
 
@@ -262,6 +266,19 @@ def _load_name_set_mysql(conn) -> frozenset[str]:
     return frozenset(names)
 
 
+@dataclass
+class AuditSummary:
+    """Structured residual-PII audit summary across restricted roles."""
+
+    database: str
+    sample: int
+    roles_audited: list[str]
+    findings_by_role: dict[str, dict[str, dict[str, int]]] = field(default_factory=dict)
+    total_residual: int = 0
+    passed: bool = True
+    duration_seconds: float = 0.0
+
+
 def _report(role: str, schema: str, findings: dict[str, dict[str, int]], scanned_note: str) -> None:
     total = sum(sum(v.values()) for v in findings.values())
     print(f"\n  [{role}] schema/db={schema}  residual values={total}  ({scanned_note})")
@@ -278,7 +295,8 @@ def audit_postgres(
     policy: dict[str, Any],
     catalog_path: Path,
     sample: int = 0,
-) -> None:
+) -> AuditSummary:
+    t0 = time.perf_counter()
     catalog = _load_catalog(catalog_path)
     resolver = PolicyResolver(policy)
     rules = _load_rules()
@@ -289,24 +307,42 @@ def audit_postgres(
         password=settings["pg_password"],
     )
     conn.autocommit = True
-    name_set = _load_name_set_pg(conn)
+    roles_audited: list[str] = []
+    findings_by_role: dict[str, dict[str, dict[str, int]]] = {}
+    total_residual = 0
+    try:
+        name_set = _load_name_set_pg(conn)
 
-    print("\n  PostgreSQL residual-PII audit (Phase 1 detectors)")
-    print("  " + "─" * 60)
-    for role_cfg in policy.get("roles", []):
-        role = role_cfg["name"]
-        schema = role_cfg["db_schema"]
-        if role == "Admin":
-            print(f"\n  [{role}] sees raw data by policy — skipped.")
-            continue
-        masked_map = _masked_type_map(resolver, role, catalog)
-        stream = _pg_stream(conn, schema)
-        findings = _audit_role(
-            role, schema, catalog, resolver, masked_map, rules, name_set, stream, sample
-        )
-        _report(role, schema, findings,
-                "all rows" if sample <= 0 else f"sample ≤{sample} rows/column")
-    conn.close()
+        print("\n  PostgreSQL residual-PII audit (Phase 1 detectors)")
+        print("  " + "─" * 60)
+        for role_cfg in policy.get("roles", []):
+            role = role_cfg["name"]
+            schema = role_cfg["db_schema"]
+            if role == "Admin":
+                print(f"\n  [{role}] sees raw data by policy — skipped.")
+                continue
+            roles_audited.append(role)
+            masked_map = _masked_type_map(resolver, role, catalog)
+            stream = _pg_stream(conn, schema)
+            findings = _audit_role(
+                role, schema, catalog, resolver, masked_map, rules, name_set, stream, sample
+            )
+            findings_by_role[role] = findings
+            total_residual += sum(sum(v.values()) for v in findings.values())
+            _report(role, schema, findings,
+                    "all rows" if sample <= 0 else f"sample ≤{sample} rows/column")
+    finally:
+        conn.close()
+
+    return AuditSummary(
+        database="postgres",
+        sample=sample,
+        roles_audited=roles_audited,
+        findings_by_role=findings_by_role,
+        total_residual=total_residual,
+        passed=(total_residual == 0),
+        duration_seconds=round(time.perf_counter() - t0, 3),
+    )
 
 
 def audit_mysql(
@@ -314,7 +350,8 @@ def audit_mysql(
     policy: dict[str, Any],
     catalog_path: Path,
     sample: int = 0,
-) -> None:
+) -> AuditSummary:
+    t0 = time.perf_counter()
     catalog = _load_catalog(catalog_path)
     resolver = PolicyResolver(policy)
     rules = _load_rules()
@@ -326,21 +363,39 @@ def audit_mysql(
         charset="utf8mb4", autocommit=True,
         cursorclass=pymysql.cursors.SSCursor,
     )
-    name_set = _load_name_set_mysql(conn)
+    roles_audited: list[str] = []
+    findings_by_role: dict[str, dict[str, dict[str, int]]] = {}
+    total_residual = 0
+    try:
+        name_set = _load_name_set_mysql(conn)
 
-    print("\n  MySQL residual-PII audit (Phase 1 detectors)")
-    print("  " + "─" * 60)
-    for role_cfg in policy.get("roles", []):
-        role = role_cfg["name"]
-        schema = role_cfg["db_schema"]
-        if role == "Admin":
-            print(f"\n  [{role}] sees raw data by policy — skipped.")
-            continue
-        masked_map = _masked_type_map(resolver, role, catalog)
-        stream = _mysql_stream(conn, schema)
-        findings = _audit_role(
-            role, schema, catalog, resolver, masked_map, rules, name_set, stream, sample
-        )
-        _report(role, schema, findings,
-                "all rows" if sample <= 0 else f"sample ≤{sample} rows/column")
-    conn.close()
+        print("\n  MySQL residual-PII audit (Phase 1 detectors)")
+        print("  " + "─" * 60)
+        for role_cfg in policy.get("roles", []):
+            role = role_cfg["name"]
+            schema = role_cfg["db_schema"]
+            if role == "Admin":
+                print(f"\n  [{role}] sees raw data by policy — skipped.")
+                continue
+            roles_audited.append(role)
+            masked_map = _masked_type_map(resolver, role, catalog)
+            stream = _mysql_stream(conn, schema)
+            findings = _audit_role(
+                role, schema, catalog, resolver, masked_map, rules, name_set, stream, sample
+            )
+            findings_by_role[role] = findings
+            total_residual += sum(sum(v.values()) for v in findings.values())
+            _report(role, schema, findings,
+                    "all rows" if sample <= 0 else f"sample ≤{sample} rows/column")
+    finally:
+        conn.close()
+
+    return AuditSummary(
+        database="mysql",
+        sample=sample,
+        roles_audited=roles_audited,
+        findings_by_role=findings_by_role,
+        total_residual=total_residual,
+        passed=(total_residual == 0),
+        duration_seconds=round(time.perf_counter() - t0, 3),
+    )

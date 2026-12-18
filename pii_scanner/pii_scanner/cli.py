@@ -1,6 +1,8 @@
 """CLI entrypoint.
 
 Usage:
+    saffron                                      (interactive role-based CLI)
+    scan console                                 (interactive role-based CLI)
     scan scan --db postgres|mysql
     scan apply --db postgres|mysql [--dry-run]
     scan remove --db postgres|mysql
@@ -31,16 +33,58 @@ logging.basicConfig(
 logger = logging.getLogger(__name__)
 
 
-@click.group()
+@click.group(invoke_without_command=True)
 @click.option("--env", default=None, help="Path to .env file (default: auto-discover).")
 @click.pass_context
 def cli(ctx: click.Context, env: str | None) -> None:
-    """BFSI-01 PII Scanner – Phase 1."""
+    """BFSI-01 Saffron Bank Smart Data Masking CLI."""
     ctx.ensure_object(dict)
     env_path = Path(env) if env else None
     config.load(env_path)
     ctx.obj["settings"] = config.settings
     ctx.obj["rules"] = config.rules
+    if ctx.invoked_subcommand is None:
+        _launch_console(config.settings, config.policy, config.rules)
+
+
+def _launch_console(
+    settings: dict,
+    policy: dict,
+    rules: dict,
+    *,
+    db: str | None = None,
+) -> None:
+    from .ui.app import SaffronCLIApp
+    app = SaffronCLIApp(settings, policy, rules)
+    raise SystemExit(app.run(initial_db=db))
+
+
+@cli.command("console")
+@click.option(
+    "--db",
+    default=None,
+    type=click.Choice(["postgres", "mysql"], case_sensitive=False),
+    help="Pre-select target database backend.",
+)
+@click.pass_context
+def console_subcmd(ctx: click.Context, db: str | None) -> None:
+    """Launch the authenticated role-based interactive Rich CLI."""
+    _launch_console(ctx.obj["settings"], config.policy, ctx.obj["rules"], db=db)
+
+
+@click.command()
+@click.option("--env", default=None, help="Path to .env file (default: auto-discover).")
+@click.option(
+    "--db",
+    default=None,
+    type=click.Choice(["postgres", "mysql"], case_sensitive=False),
+    help="Pre-select target database backend.",
+)
+def console_cmd(env: str | None, db: str | None) -> None:
+    """Saffron Bank Smart Data Masking interactive role-based CLI."""
+    env_path = Path(env) if env else None
+    config.load(env_path)
+    _launch_console(config.settings, config.policy, config.rules, db=db)
 
 
 @cli.command("scan")
@@ -156,6 +200,31 @@ def apply_cmd(ctx: click.Context, db: str, dry_run: bool, catalog: str | None) -
     else:
         apply_mysql(s, p, cat_path, dry_run=dry_run)
     if not dry_run:
+        from .security_store import MySQLSecurityStore, PostgresSecurityStore
+        from .masking.apply import _execute_mysql, _execute_pg, _secrets
+        roles = p.get("roles", [])
+        users = config.load_user_roster()
+        secrets = _secrets(s)
+        if db.lower() == "postgres":
+            import psycopg2 as _pg
+            conn = _pg.connect(
+                host=s["pg_host"], port=s["pg_port"], dbname=s["pg_db"],
+                user=s["pg_user"], password=s["pg_password"],
+            )
+            try:
+                _execute_pg(conn, PostgresSecurityStore.bootstrap_statements(roles, users), False, secrets, fail_on_error=True)
+            finally:
+                conn.close()
+        else:
+            import pymysql as _my
+            conn = _my.connect(
+                host=s["mysql_host"], port=s["mysql_port"], database=s["mysql_db"],
+                user="root", password=s["mysql_root_password"], charset="utf8mb4",
+            )
+            try:
+                _execute_mysql(conn, MySQLSecurityStore.bootstrap_statements(roles, users), False, secrets, fail_on_error=True)
+            finally:
+                conn.close()
         print(f"\nDone.  Masking applied on {db.lower()}.\n")
 
 
@@ -223,3 +292,7 @@ def evaluate_cmd(
 ) -> None:
     """Compare catalog.yaml against ground_truth.yaml and report metrics."""
     run_evaluate(Path(catalog), Path(truth))
+
+
+if __name__ == "__main__":
+    cli()

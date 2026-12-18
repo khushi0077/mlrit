@@ -355,7 +355,7 @@ column_hints:
     tag: FINANCIAL_CONFIDENTIAL
     word_part: true
 
-  - hint: [credit_score, credit_limit]
+  - hint: [credit_score]
     pii_type: CREDIT_SCORE
     tag: FINANCIAL_CONFIDENTIAL
     word_part: false
@@ -400,7 +400,7 @@ regex_detectors:
     tag: PII_HIGH
     validated: true
     min_count: 1
-    pattern: '\b\d{4}[ -]\d{4}[ -]\d{4}\b'
+    pattern: '(?<![\d-])\d{4}[ -]\d{4}[ -]\d{4}(?![ -]?\d)'
     require_luhn: false
 
   # ── Aadhaar bare (12 digits, no grouping) ────────────────────────────────
@@ -442,7 +442,7 @@ regex_detectors:
     tag: PII_HIGH
     validated: false
     min_count: 1
-    pattern: '(?:(?:\+91|0091|91(?=\d{10}\b))[\s-]?)?(?<!\d)[6-9]\d{4}[\s-]?\d{5}(?!\d)'
+    pattern: '(?<![\dA-Za-z])(?:(?:\+91|0091|91(?=\d{10}\b))[\s-]?)?[6-9]\d{4}[\s-]?\d{5}(?!\d)'
     require_luhn: false
     below_threshold_tag: REVIEW
 
@@ -452,7 +452,7 @@ regex_detectors:
     tag: PII_HIGH
     validated: false
     min_count: 1
-    pattern: '(?:\+?1[\s.-]?)?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}\b'
+    pattern: '(?<![\dA-Za-z])(?:\+?1[\s.-]?\(?\d{3}\)?[\s.-]?\d{3}[\s.-]?\d{4}|\(\d{3}\)[\s.-]?\d{3}[\s.-]?\d{4}|(?!(?:91|0091)\d)[2-9]\d{2}[\s.-]\d{3}[\s.-]\d{4})(?![\dA-Za-z-])'
     require_luhn: false
     below_threshold_tag: REVIEW
 

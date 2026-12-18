@@ -98,14 +98,19 @@ class MySQLAdapter(AbstractAdapter):
         use LIMIT/OFFSET pagination to avoid loading an entire large column
         into memory at once.
         """
-        limit_clause = f"LIMIT {sample_size}" if sample_size > 0 else ""
-        # Backtick-quote identifiers
-        query = f"SELECT `{column}` FROM `{table}` {limit_clause}"
-
         offset = 0
         with self._conn.cursor() as cur:
             while True:
-                paginated = f"{query} LIMIT {batch_size} OFFSET {offset}"
+                if sample_size > 0:
+                    remaining = sample_size - offset
+                    if remaining <= 0:
+                        break
+                    fetch_limit = remaining if batch_size <= 0 else min(batch_size, remaining)
+                    paginated = f"SELECT `{column}` FROM `{table}` LIMIT {fetch_limit} OFFSET {offset}"
+                elif batch_size > 0:
+                    paginated = f"SELECT `{column}` FROM `{table}` LIMIT {batch_size} OFFSET {offset}"
+                else:
+                    paginated = f"SELECT `{column}` FROM `{table}`"
                 cur.execute(paginated)
                 rows = cur.fetchall()
                 if not rows:
@@ -115,9 +120,9 @@ class MySQLAdapter(AbstractAdapter):
                     str(row[0]) if row[0] is not None else None
                     for row in rows
                 ]
-                offset += batch_size
-                if sample_size > 0 and offset >= sample_size:
+                if batch_size <= 0:
                     break
+                offset += batch_size
 
     # ── convenience ─────────────────────────────────────────────────────────
 
