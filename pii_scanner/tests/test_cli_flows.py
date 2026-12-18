@@ -5,7 +5,6 @@ from __future__ import annotations
 import io
 from pathlib import Path
 
-import pytest
 import yaml
 from click.testing import CliRunner
 from rich.console import Console
@@ -18,7 +17,6 @@ from pii_scanner.security_store import (
     MaskingHistoryRecord,
     MemorySecurityStore,
     ScanHistoryRecord,
-    new_id,
     utc_now,
 )
 from pii_scanner.ui.app import SaffronCLIApp

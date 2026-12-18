@@ -1,12 +1,6 @@
 """Tests for regex detectors, overlap logic and threshold/fail-closed policy."""
 
-import pytest
-
-from pii_scanner.detectors.regex_detector import (
-    RegexDetector,
-    _has_91_prefix,
-    _is_aadhaar_grouped,
-)
+from pii_scanner.detectors.regex_detector import RegexDetector, _has_91_prefix
 
 # Shared minimal rules used across multiple tests.
 _RULES: dict = {

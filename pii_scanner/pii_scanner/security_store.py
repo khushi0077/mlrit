@@ -24,10 +24,13 @@ from __future__ import annotations
 
 import abc
 import json
+import logging
 import uuid
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from typing import Any
+
+_log = logging.getLogger(__name__)
 
 
 def utc_now() -> datetime:
@@ -316,7 +319,37 @@ class SecurityStore(abc.ABC):
     ) -> bool: ...
 
 
-# ── In-Memory implementation (unit tests / offline simulation) ────────────────
+def append_audit_safe(
+    store: SecurityStore,
+    *,
+    actor: str,
+    actor_role: str,
+    event_type: str,
+    severity: str,
+    database_id: str,
+    resource: str,
+    outcome: str,
+    details: dict[str, Any] | None = None,
+) -> None:
+    """Append an audit event cleanly without masking a primary error."""
+    try:
+        store.append_audit_event(
+            AuditEventRecord(
+                event_id=new_id("AUD"),
+                ts=utc_now(),
+                actor=actor,
+                actor_role=actor_role,
+                event_type=event_type,
+                severity=severity,
+                database_id=database_id,
+                resource=resource,
+                outcome=outcome,
+                details=details or {},
+            )
+        )
+    except Exception as exc:  # pragma: no cover - preserve primary control flow
+        _log.debug("Audit write skipped: %s", exc)
+
 
 class MemorySecurityStore(SecurityStore):
     """In-memory SecurityStore preserving DB semantics for offline unit tests."""
@@ -588,13 +621,12 @@ def _sev_rank(severity: str) -> int:
     return {"CRITICAL": 0, "HIGH": 1, "MEDIUM": 2, "LOW": 3}.get(severity, 4)
 
 
-# ── Database-backed implementations (PostgreSQL & MySQL) ──────────────────────
-
 class _BaseSqlSecurityStore(SecurityStore, abc.ABC):
     """Shared parameterized SQL behavior across PostgreSQL and MySQL."""
 
+    _sec_schema: str = ""
+
     def __init__(self, conn_factory) -> None:
-        """*conn_factory* returns a live DB connection for the current session."""
         self._conn_factory = conn_factory
 
     def _with_conn(self, fn):
@@ -604,9 +636,348 @@ class _BaseSqlSecurityStore(SecurityStore, abc.ABC):
         finally:
             conn.close()
 
+    def _dt(self, dt: datetime) -> Any:
+        return dt
+
+    def _bool_val(self, val: bool) -> Any:
+        return bool(val)
+
+    def list_audit_events(
+        self,
+        *,
+        actor: str | None = None,
+        event_type: str | None = None,
+        limit: int = 100,
+    ) -> list[AuditEventRecord]:
+        def _run(conn):
+            tbl = (
+                f"{self._sec_schema}.audit_logs_own"
+                if actor is not None
+                else f"{self._sec_schema}.audit_logs"
+            )
+            clauses: list[str] = []
+            params: list[Any] = []
+            if actor is not None:
+                clauses.append("actor = %s")
+                params.append(actor)
+            if event_type is not None:
+                clauses.append("event_type = %s")
+                params.append(event_type)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT event_id, ts, actor, actor_role, event_type, severity, "
+                    f"database_id, resource, outcome, details_json "
+                    f"FROM {tbl} {where} ORDER BY ts DESC LIMIT %s",
+                    params,
+                )
+                rows = cur.fetchall()
+            return [
+                AuditEventRecord(
+                    event_id=r[0], ts=parse_dt(r[1]), actor=r[2], actor_role=r[3],
+                    event_type=r[4], severity=r[5], database_id=r[6], resource=r[7],
+                    outcome=r[8], details=json.loads(r[9] or "{}"),
+                )
+                for r in rows
+            ]
+        return self._with_conn(_run)
+
+    def record_scan(self, rec: ScanHistoryRecord) -> None:
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO {self._sec_schema}.scan_history "
+                    "(scan_id, ts, database_id, triggered_by, table_count, column_count, tag_counts_json, columns_json) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        rec.scan_id, self._dt(rec.ts), rec.database_id, rec.triggered_by,
+                        rec.table_count, rec.column_count,
+                        json.dumps(rec.tag_counts), json.dumps(rec.columns),
+                    ),
+                )
+            conn.commit()
+        self._with_conn(_run)
+
+    def list_scan_history(
+        self, database_id: str | None = None, limit: int = 20
+    ) -> list[ScanHistoryRecord]:
+        def _run(conn):
+            where = "WHERE database_id = %s" if database_id else ""
+            params: list[Any] = ([database_id] if database_id else []) + [limit]
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT scan_id, ts, database_id, triggered_by, table_count, column_count, "
+                    f"tag_counts_json, columns_json FROM {self._sec_schema}.scan_history "
+                    f"{where} ORDER BY ts DESC LIMIT %s",
+                    params,
+                )
+                rows = cur.fetchall()
+            return [
+                ScanHistoryRecord(
+                    scan_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
+                    table_count=int(r[4]), column_count=int(r[5]),
+                    tag_counts=json.loads(r[6] or "{}"),
+                    columns=json.loads(r[7] or "[]"),
+                )
+                for r in rows
+            ]
+        return self._with_conn(_run)
+
+    def record_masking_run(self, rec: MaskingHistoryRecord) -> None:
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO {self._sec_schema}.masking_history "
+                    "(run_id, ts, database_id, operation, actor, checksum_verified, residual_count, status, summary_json) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        rec.run_id, self._dt(rec.ts), rec.database_id, rec.operation,
+                        rec.actor, self._bool_val(rec.checksum_verified), rec.residual_count,
+                        rec.status, json.dumps(rec.summary),
+                    ),
+                )
+            conn.commit()
+        self._with_conn(_run)
+
+    def list_masking_history(
+        self, database_id: str | None = None, limit: int = 20
+    ) -> list[MaskingHistoryRecord]:
+        def _run(conn):
+            where = "WHERE database_id = %s" if database_id else ""
+            params: list[Any] = ([database_id] if database_id else []) + [limit]
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT run_id, ts, database_id, operation, actor, checksum_verified, "
+                    f"residual_count, status, summary_json FROM {self._sec_schema}.masking_history "
+                    f"{where} ORDER BY ts DESC LIMIT %s",
+                    params,
+                )
+                rows = cur.fetchall()
+            return [
+                MaskingHistoryRecord(
+                    run_id=r[0], ts=parse_dt(r[1]), database_id=r[2], operation=r[3],
+                    actor=r[4], checksum_verified=bool(r[5]), residual_count=int(r[6]),
+                    status=r[7], summary=json.loads(r[8] or "{}"),
+                )
+                for r in rows
+            ]
+        return self._with_conn(_run)
+
+    def save_exposure_snapshot(self, snap: ExposureSnapshotRecord) -> None:
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"INSERT INTO {self._sec_schema}.exposure_snapshots "
+                    "(snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
+                    "total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        snap.snapshot_id, self._dt(snap.ts), snap.database_id, snap.triggered_by,
+                        snap.unique_cards_count, snap.total_occurrences,
+                        snap.multi_location_cards_count,
+                        json.dumps(snap.location_counts),
+                        json.dumps(snap.protection_status),
+                    ),
+                )
+                if snap.cards:
+                    cur.executemany(
+                        f"INSERT INTO {self._sec_schema}.exposure_card_summary "
+                        "(snapshot_id, card_hmac, locations_json, total_occurrences, protection_status) "
+                        "VALUES (%s, %s, %s, %s, %s)",
+                        [
+                            (
+                                snap.snapshot_id, c.card_hmac,
+                                json.dumps(c.locations), c.total_occurrences,
+                                c.protection_status,
+                            )
+                            for c in snap.cards
+                        ],
+                    )
+            conn.commit()
+        self._with_conn(_run)
+
+    def get_latest_exposure_snapshot(
+        self, database_id: str | None = None
+    ) -> ExposureSnapshotRecord | None:
+        snaps = self.list_exposure_snapshots(database_id=database_id, limit=1)
+        if not snaps:
+            return None
+        snap = snaps[0]
+
+        def _load_cards(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT card_hmac, locations_json, total_occurrences, protection_status "
+                    f"FROM {self._sec_schema}.exposure_card_summary "
+                    "WHERE snapshot_id = %s ORDER BY total_occurrences DESC",
+                    (snap.snapshot_id,),
+                )
+                return [
+                    ExposureCardRecord(
+                        card_hmac=r[0], locations=json.loads(r[1] or "{}"),
+                        total_occurrences=int(r[2]), protection_status=r[3],
+                    )
+                    for r in cur.fetchall()
+                ]
+        snap.cards = self._with_conn(_load_cards)
+        return snap
+
+    def list_exposure_snapshots(
+        self, database_id: str | None = None, limit: int = 10
+    ) -> list[ExposureSnapshotRecord]:
+        def _run(conn):
+            where = "WHERE database_id = %s" if database_id else ""
+            params: list[Any] = ([database_id] if database_id else []) + [limit]
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
+                    f"total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json "
+                    f"FROM {self._sec_schema}.exposure_snapshots {where} ORDER BY ts DESC LIMIT %s",
+                    params,
+                )
+                rows = cur.fetchall()
+            return [
+                ExposureSnapshotRecord(
+                    snapshot_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
+                    unique_cards_count=int(r[4]), total_occurrences=int(r[5]),
+                    multi_location_cards_count=int(r[6]),
+                    location_counts=json.loads(r[7] or "{}"),
+                    protection_status=json.loads(r[8] or "{}"),
+                )
+                for r in rows
+            ]
+        return self._with_conn(_run)
+
+    def upsert_alert(self, alert: SecurityAlertRecord) -> SecurityAlertRecord:
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT alert_id, severity FROM {self._sec_schema}.security_alerts "
+                    "WHERE fingerprint = %s AND status <> 'RESOLVED' LIMIT 1",
+                    (alert.fingerprint,),
+                )
+                row = cur.fetchone()
+                if row:
+                    existing_id, existing_sev = row
+                    new_sev = alert.severity if _sev_rank(alert.severity) < _sev_rank(existing_sev) else existing_sev
+                    cur.execute(
+                        f"UPDATE {self._sec_schema}.security_alerts "
+                        "SET updated_at=%s, severity=%s, evidence_json=%s, explanation=%s, recommendation=%s "
+                        "WHERE alert_id=%s",
+                        (
+                            self._dt(alert.updated_at), new_sev,
+                            json.dumps(alert.evidence), alert.explanation,
+                            alert.recommendation, existing_id,
+                        ),
+                    )
+                    conn.commit()
+                    alert.alert_id = existing_id
+                    alert.severity = new_sev
+                    return alert
+                cur.execute(
+                    f"INSERT INTO {self._sec_schema}.security_alerts "
+                    "(alert_id, fingerprint, created_at, updated_at, severity, title, database_id, "
+                    "resource, evidence_json, explanation, recommendation, status, source) "
+                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
+                    (
+                        alert.alert_id, alert.fingerprint,
+                        self._dt(alert.created_at), self._dt(alert.updated_at),
+                        alert.severity, alert.title, alert.database_id, alert.resource,
+                        json.dumps(alert.evidence), alert.explanation, alert.recommendation,
+                        alert.status, alert.source,
+                    ),
+                )
+            conn.commit()
+            return alert
+        return self._with_conn(_run)
+
+    def list_alerts(
+        self,
+        *,
+        severity: str | None = None,
+        status: str | None = None,
+        limit: int = 100,
+    ) -> list[SecurityAlertRecord]:
+        def _run(conn):
+            clauses: list[str] = []
+            params: list[Any] = []
+            if severity is not None:
+                clauses.append("severity = %s")
+                params.append(severity)
+            if status is not None:
+                clauses.append("status = %s")
+                params.append(status)
+            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+            params.append(limit)
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
+                    f"database_id, resource, evidence_json, explanation, recommendation, status, "
+                    f"source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
+                    f"FROM {self._sec_schema}.security_alerts {where} "
+                    f"ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END, "
+                    f"updated_at DESC LIMIT %s",
+                    params,
+                )
+                rows = cur.fetchall()
+            return [_row_to_alert(r) for r in rows]
+        return self._with_conn(_run)
+
+    def get_alert(self, alert_id: str) -> SecurityAlertRecord | None:
+        def _run(conn):
+            with conn.cursor() as cur:
+                cur.execute(
+                    f"SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
+                    f"database_id, resource, evidence_json, explanation, recommendation, status, "
+                    f"source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
+                    f"FROM {self._sec_schema}.security_alerts WHERE alert_id = %s",
+                    (alert_id,),
+                )
+                row = cur.fetchone()
+            return _row_to_alert(row) if row else None
+        return self._with_conn(_run)
+
+    def update_alert_status(
+        self,
+        alert_id: str,
+        *,
+        status: str,
+        actor: str,
+        note: str | None = None,
+    ) -> SecurityAlertRecord:
+        def _run(conn):
+            now = self._dt(utc_now())
+            with conn.cursor() as cur:
+                if status == "ACKNOWLEDGED":
+                    cur.execute(
+                        f"UPDATE {self._sec_schema}.security_alerts "
+                        "SET status=%s, updated_at=%s, acknowledged_by=%s, acknowledged_at=%s "
+                        "WHERE alert_id=%s",
+                        (status, now, actor, now, alert_id),
+                    )
+                elif status == "RESOLVED":
+                    cur.execute(
+                        f"UPDATE {self._sec_schema}.security_alerts "
+                        "SET status=%s, updated_at=%s, resolved_by=%s, resolved_at=%s, resolution_note=%s "
+                        "WHERE alert_id=%s",
+                        (status, now, actor, now, note, alert_id),
+                    )
+                else:
+                    raise ValueError(f"Unsupported alert status: {status}")
+                if cur.rowcount == 0:
+                    raise KeyError(f"Alert not found: {alert_id}")
+            conn.commit()
+            updated = self.get_alert(alert_id)
+            assert updated is not None
+            return updated
+        return self._with_conn(_run)
+
 
 class PostgresSecurityStore(_BaseSqlSecurityStore):
     """PostgreSQL security store backed by `_saffron_sec` and `_masking`."""
+
+    _sec_schema = "_saffron_sec"
 
     @staticmethod
     def bootstrap_statements(
@@ -801,335 +1172,12 @@ class PostgresSecurityStore(_BaseSqlSecurityStore):
             conn.commit()
         self._with_conn(_run)
 
-    def list_audit_events(
-        self,
-        *,
-        actor: str | None = None,
-        event_type: str | None = None,
-        limit: int = 100,
-    ) -> list[AuditEventRecord]:
-        def _run(conn):
-            tbl = "_saffron_sec.audit_logs_own" if actor is not None else "_saffron_sec.audit_logs"
-            clauses: list[str] = []
-            params: list[Any] = []
-            if actor is not None:
-                clauses.append("actor = %s")
-                params.append(actor)
-            if event_type is not None:
-                clauses.append("event_type = %s")
-                params.append(event_type)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            params.append(limit)
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT event_id, ts, actor, actor_role, event_type, severity, "
-                    f"database_id, resource, outcome, details_json "
-                    f"FROM {tbl} {where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                AuditEventRecord(
-                    event_id=r[0], ts=parse_dt(r[1]), actor=r[2], actor_role=r[3],
-                    event_type=r[4], severity=r[5], database_id=r[6], resource=r[7],
-                    outcome=r[8], details=json.loads(r[9] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def record_scan(self, rec: ScanHistoryRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO _saffron_sec.scan_history "
-                    "(scan_id, ts, database_id, triggered_by, table_count, column_count, tag_counts_json, columns_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        rec.scan_id, rec.ts, rec.database_id, rec.triggered_by,
-                        rec.table_count, rec.column_count,
-                        json.dumps(rec.tag_counts), json.dumps(rec.columns),
-                    ),
-                )
-            conn.commit()
-        self._with_conn(_run)
-
     def get_latest_scan_columns(self, database_id: str) -> list[dict[str, Any]]:
         def _run(conn):
             with conn.cursor() as cur:
                 cur.execute("SELECT public.sec_latest_scan_columns(%s)", (database_id,))
                 row = cur.fetchone()
             return json.loads(row[0] or "[]") if row else []
-        return self._with_conn(_run)
-
-    def list_scan_history(
-        self, database_id: str | None = None, limit: int = 20
-    ) -> list[ScanHistoryRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT scan_id, ts, database_id, triggered_by, table_count, column_count, "
-                    f"tag_counts_json, columns_json FROM _saffron_sec.scan_history "
-                    f"{where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                ScanHistoryRecord(
-                    scan_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
-                    table_count=r[4], column_count=r[5],
-                    tag_counts=json.loads(r[6] or "{}"),
-                    columns=json.loads(r[7] or "[]"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def record_masking_run(self, rec: MaskingHistoryRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO _saffron_sec.masking_history "
-                    "(run_id, ts, database_id, operation, actor, checksum_verified, residual_count, status, summary_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        rec.run_id, rec.ts, rec.database_id, rec.operation, rec.actor,
-                        rec.checksum_verified, rec.residual_count, rec.status,
-                        json.dumps(rec.summary),
-                    ),
-                )
-            conn.commit()
-        self._with_conn(_run)
-
-    def list_masking_history(
-        self, database_id: str | None = None, limit: int = 20
-    ) -> list[MaskingHistoryRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT run_id, ts, database_id, operation, actor, checksum_verified, "
-                    f"residual_count, status, summary_json FROM _saffron_sec.masking_history "
-                    f"{where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                MaskingHistoryRecord(
-                    run_id=r[0], ts=parse_dt(r[1]), database_id=r[2], operation=r[3],
-                    actor=r[4], checksum_verified=bool(r[5]), residual_count=int(r[6]),
-                    status=r[7], summary=json.loads(r[8] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def save_exposure_snapshot(self, snap: ExposureSnapshotRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO _saffron_sec.exposure_snapshots "
-                    "(snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
-                    "total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        snap.snapshot_id, snap.ts, snap.database_id, snap.triggered_by,
-                        snap.unique_cards_count, snap.total_occurrences,
-                        snap.multi_location_cards_count,
-                        json.dumps(snap.location_counts),
-                        json.dumps(snap.protection_status),
-                    ),
-                )
-                if snap.cards:
-                    cur.executemany(
-                        "INSERT INTO _saffron_sec.exposure_card_summary "
-                        "(snapshot_id, card_hmac, locations_json, total_occurrences, protection_status) "
-                        "VALUES (%s, %s, %s, %s, %s)",
-                        [
-                            (
-                                snap.snapshot_id, c.card_hmac,
-                                json.dumps(c.locations), c.total_occurrences,
-                                c.protection_status,
-                            )
-                            for c in snap.cards
-                        ],
-                    )
-            conn.commit()
-        self._with_conn(_run)
-
-    def get_latest_exposure_snapshot(
-        self, database_id: str | None = None
-    ) -> ExposureSnapshotRecord | None:
-        snaps = self.list_exposure_snapshots(database_id=database_id, limit=1)
-        if not snaps:
-            return None
-        snap = snaps[0]
-        def _load_cards(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT card_hmac, locations_json, total_occurrences, protection_status "
-                    "FROM _saffron_sec.exposure_card_summary "
-                    "WHERE snapshot_id = %s ORDER BY total_occurrences DESC",
-                    (snap.snapshot_id,),
-                )
-                return [
-                    ExposureCardRecord(
-                        card_hmac=r[0], locations=json.loads(r[1] or "{}"),
-                        total_occurrences=int(r[2]), protection_status=r[3],
-                    )
-                    for r in cur.fetchall()
-                ]
-        snap.cards = self._with_conn(_load_cards)
-        return snap
-
-    def list_exposure_snapshots(
-        self, database_id: str | None = None, limit: int = 10
-    ) -> list[ExposureSnapshotRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
-                    f"total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json "
-                    f"FROM _saffron_sec.exposure_snapshots {where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                ExposureSnapshotRecord(
-                    snapshot_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
-                    unique_cards_count=int(r[4]), total_occurrences=int(r[5]),
-                    multi_location_cards_count=int(r[6]),
-                    location_counts=json.loads(r[7] or "{}"),
-                    protection_status=json.loads(r[8] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def upsert_alert(self, alert: SecurityAlertRecord) -> SecurityAlertRecord:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT alert_id, severity FROM _saffron_sec.security_alerts "
-                    "WHERE fingerprint = %s AND status <> 'RESOLVED' LIMIT 1",
-                    (alert.fingerprint,),
-                )
-                row = cur.fetchone()
-                if row:
-                    existing_id, existing_sev = row
-                    new_sev = alert.severity if _sev_rank(alert.severity) < _sev_rank(existing_sev) else existing_sev
-                    cur.execute(
-                        "UPDATE _saffron_sec.security_alerts "
-                        "SET updated_at=%s, severity=%s, evidence_json=%s, explanation=%s, recommendation=%s "
-                        "WHERE alert_id=%s",
-                        (
-                            alert.updated_at, new_sev, json.dumps(alert.evidence),
-                            alert.explanation, alert.recommendation, existing_id,
-                        ),
-                    )
-                    conn.commit()
-                    alert.alert_id = existing_id
-                    alert.severity = new_sev
-                    return alert
-                cur.execute(
-                    "INSERT INTO _saffron_sec.security_alerts "
-                    "(alert_id, fingerprint, created_at, updated_at, severity, title, database_id, "
-                    "resource, evidence_json, explanation, recommendation, status, source) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        alert.alert_id, alert.fingerprint, alert.created_at, alert.updated_at,
-                        alert.severity, alert.title, alert.database_id, alert.resource,
-                        json.dumps(alert.evidence), alert.explanation, alert.recommendation,
-                        alert.status, alert.source,
-                    ),
-                )
-            conn.commit()
-            return alert
-        return self._with_conn(_run)
-
-    def list_alerts(
-        self,
-        *,
-        severity: str | None = None,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[SecurityAlertRecord]:
-        def _run(conn):
-            clauses, params = [], []
-            if severity is not None:
-                clauses.append("severity = %s")
-                params.append(severity)
-            if status is not None:
-                clauses.append("status = %s")
-                params.append(status)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            params.append(limit)
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
-                    f"database_id, resource, evidence_json, explanation, recommendation, status, "
-                    f"source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
-                    f"FROM _saffron_sec.security_alerts {where} "
-                    f"ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END, "
-                    f"updated_at DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [_row_to_alert(r) for r in rows]
-        return self._with_conn(_run)
-
-    def get_alert(self, alert_id: str) -> SecurityAlertRecord | None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
-                    "database_id, resource, evidence_json, explanation, recommendation, status, "
-                    "source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
-                    "FROM _saffron_sec.security_alerts WHERE alert_id = %s",
-                    (alert_id,),
-                )
-                row = cur.fetchone()
-            return _row_to_alert(row) if row else None
-        return self._with_conn(_run)
-
-    def update_alert_status(
-        self,
-        alert_id: str,
-        *,
-        status: str,
-        actor: str,
-        note: str | None = None,
-    ) -> SecurityAlertRecord:
-        def _run(conn):
-            now = utc_now()
-            with conn.cursor() as cur:
-                if status == "ACKNOWLEDGED":
-                    cur.execute(
-                        "UPDATE _saffron_sec.security_alerts "
-                        "SET status=%s, updated_at=%s, acknowledged_by=%s, acknowledged_at=%s "
-                        "WHERE alert_id=%s",
-                        (status, now, actor, now, alert_id),
-                    )
-                elif status == "RESOLVED":
-                    cur.execute(
-                        "UPDATE _saffron_sec.security_alerts "
-                        "SET status=%s, updated_at=%s, resolved_by=%s, resolved_at=%s, resolution_note=%s "
-                        "WHERE alert_id=%s",
-                        (status, now, actor, now, note, alert_id),
-                    )
-                else:
-                    raise ValueError(f"Unsupported alert status: {status}")
-                if cur.rowcount == 0:
-                    raise KeyError(f"Alert not found: {alert_id}")
-            conn.commit()
-            updated = self.get_alert(alert_id)
-            assert updated is not None
-            return updated
         return self._with_conn(_run)
 
     def create_break_glass_request(
@@ -1274,6 +1322,8 @@ class PostgresSecurityStore(_BaseSqlSecurityStore):
 
 class MySQLSecurityStore(_BaseSqlSecurityStore):
     """MySQL security store backed by `saffron_security` and `saffron_masking`."""
+
+    _sec_schema = "saffron_security"
 
     @staticmethod
     def bootstrap_statements(roles: list[dict[str, Any]], users: list[dict[str, str]]) -> list[str]:
@@ -1448,6 +1498,12 @@ class MySQLSecurityStore(_BaseSqlSecurityStore):
         val = dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
         return val.astimezone(timezone.utc).strftime("%Y-%m-%d %H:%M:%S.%f")
 
+    def _dt(self, dt: datetime) -> str:
+        return self._mysql_dt(dt)
+
+    def _bool_val(self, val: bool) -> int:
+        return 1 if val else 0
+
     def append_audit_event(self, event: AuditEventRecord) -> None:
         def _run(conn):
             with conn.cursor() as cur:
@@ -1463,58 +1519,6 @@ class MySQLSecurityStore(_BaseSqlSecurityStore):
             conn.commit()
         self._with_conn(_run)
 
-    def list_audit_events(
-        self,
-        *,
-        actor: str | None = None,
-        event_type: str | None = None,
-        limit: int = 100,
-    ) -> list[AuditEventRecord]:
-        def _run(conn):
-            tbl = "saffron_security.audit_logs_own" if actor is not None else "saffron_security.audit_logs"
-            clauses, params = [], []
-            if actor is not None:
-                clauses.append("actor = %s")
-                params.append(actor)
-            if event_type is not None:
-                clauses.append("event_type = %s")
-                params.append(event_type)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            params.append(limit)
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT event_id, ts, actor, actor_role, event_type, severity, "
-                    f"database_id, resource, outcome, details_json "
-                    f"FROM {tbl} {where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                AuditEventRecord(
-                    event_id=r[0], ts=parse_dt(r[1]), actor=r[2], actor_role=r[3],
-                    event_type=r[4], severity=r[5], database_id=r[6], resource=r[7],
-                    outcome=r[8], details=json.loads(r[9] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def record_scan(self, rec: ScanHistoryRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO saffron_security.scan_history "
-                    "(scan_id, ts, database_id, triggered_by, table_count, column_count, tag_counts_json, columns_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        rec.scan_id, self._mysql_dt(rec.ts), rec.database_id, rec.triggered_by,
-                        rec.table_count, rec.column_count,
-                        json.dumps(rec.tag_counts), json.dumps(rec.columns),
-                    ),
-                )
-            conn.commit()
-        self._with_conn(_run)
-
     def get_latest_scan_columns(self, database_id: str) -> list[dict[str, Any]]:
         def _run(conn):
             with conn.cursor() as cur:
@@ -1523,278 +1527,6 @@ class MySQLSecurityStore(_BaseSqlSecurityStore):
                 while cur.nextset():
                     pass
             return json.loads(row[0] or "[]") if row else []
-        return self._with_conn(_run)
-
-    def list_scan_history(
-        self, database_id: str | None = None, limit: int = 20
-    ) -> list[ScanHistoryRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT scan_id, ts, database_id, triggered_by, table_count, column_count, "
-                    f"tag_counts_json, columns_json FROM saffron_security.scan_history "
-                    f"{where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                ScanHistoryRecord(
-                    scan_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
-                    table_count=int(r[4]), column_count=int(r[5]),
-                    tag_counts=json.loads(r[6] or "{}"),
-                    columns=json.loads(r[7] or "[]"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def record_masking_run(self, rec: MaskingHistoryRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO saffron_security.masking_history "
-                    "(run_id, ts, database_id, operation, actor, checksum_verified, residual_count, status, summary_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        rec.run_id, self._mysql_dt(rec.ts), rec.database_id, rec.operation,
-                        rec.actor, 1 if rec.checksum_verified else 0, rec.residual_count,
-                        rec.status, json.dumps(rec.summary),
-                    ),
-                )
-            conn.commit()
-        self._with_conn(_run)
-
-    def list_masking_history(
-        self, database_id: str | None = None, limit: int = 20
-    ) -> list[MaskingHistoryRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT run_id, ts, database_id, operation, actor, checksum_verified, "
-                    f"residual_count, status, summary_json FROM saffron_security.masking_history "
-                    f"{where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                MaskingHistoryRecord(
-                    run_id=r[0], ts=parse_dt(r[1]), database_id=r[2], operation=r[3],
-                    actor=r[4], checksum_verified=bool(r[5]), residual_count=int(r[6]),
-                    status=r[7], summary=json.loads(r[8] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def save_exposure_snapshot(self, snap: ExposureSnapshotRecord) -> None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "INSERT INTO saffron_security.exposure_snapshots "
-                    "(snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
-                    "total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        snap.snapshot_id, self._mysql_dt(snap.ts), snap.database_id,
-                        snap.triggered_by, snap.unique_cards_count, snap.total_occurrences,
-                        snap.multi_location_cards_count,
-                        json.dumps(snap.location_counts),
-                        json.dumps(snap.protection_status),
-                    ),
-                )
-                if snap.cards:
-                    cur.executemany(
-                        "INSERT INTO saffron_security.exposure_card_summary "
-                        "(snapshot_id, card_hmac, locations_json, total_occurrences, protection_status) "
-                        "VALUES (%s, %s, %s, %s, %s)",
-                        [
-                            (
-                                snap.snapshot_id, c.card_hmac,
-                                json.dumps(c.locations), c.total_occurrences,
-                                c.protection_status,
-                            )
-                            for c in snap.cards
-                        ],
-                    )
-            conn.commit()
-        self._with_conn(_run)
-
-    def get_latest_exposure_snapshot(
-        self, database_id: str | None = None
-    ) -> ExposureSnapshotRecord | None:
-        snaps = self.list_exposure_snapshots(database_id=database_id, limit=1)
-        if not snaps:
-            return None
-        snap = snaps[0]
-        def _load_cards(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT card_hmac, locations_json, total_occurrences, protection_status "
-                    "FROM saffron_security.exposure_card_summary "
-                    "WHERE snapshot_id = %s ORDER BY total_occurrences DESC",
-                    (snap.snapshot_id,),
-                )
-                return [
-                    ExposureCardRecord(
-                        card_hmac=r[0], locations=json.loads(r[1] or "{}"),
-                        total_occurrences=int(r[2]), protection_status=r[3],
-                    )
-                    for r in cur.fetchall()
-                ]
-        snap.cards = self._with_conn(_load_cards)
-        return snap
-
-    def list_exposure_snapshots(
-        self, database_id: str | None = None, limit: int = 10
-    ) -> list[ExposureSnapshotRecord]:
-        def _run(conn):
-            where = "WHERE database_id = %s" if database_id else ""
-            params: list[Any] = ([database_id] if database_id else []) + [limit]
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT snapshot_id, ts, database_id, triggered_by, unique_cards_count, "
-                    f"total_occurrences, multi_location_cards_count, location_counts_json, protection_status_json "
-                    f"FROM saffron_security.exposure_snapshots {where} ORDER BY ts DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [
-                ExposureSnapshotRecord(
-                    snapshot_id=r[0], ts=parse_dt(r[1]), database_id=r[2], triggered_by=r[3],
-                    unique_cards_count=int(r[4]), total_occurrences=int(r[5]),
-                    multi_location_cards_count=int(r[6]),
-                    location_counts=json.loads(r[7] or "{}"),
-                    protection_status=json.loads(r[8] or "{}"),
-                )
-                for r in rows
-            ]
-        return self._with_conn(_run)
-
-    def upsert_alert(self, alert: SecurityAlertRecord) -> SecurityAlertRecord:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT alert_id, severity FROM saffron_security.security_alerts "
-                    "WHERE fingerprint = %s AND status <> 'RESOLVED' LIMIT 1",
-                    (alert.fingerprint,),
-                )
-                row = cur.fetchone()
-                if row:
-                    existing_id, existing_sev = row
-                    new_sev = alert.severity if _sev_rank(alert.severity) < _sev_rank(existing_sev) else existing_sev
-                    cur.execute(
-                        "UPDATE saffron_security.security_alerts "
-                        "SET updated_at=%s, severity=%s, evidence_json=%s, explanation=%s, recommendation=%s "
-                        "WHERE alert_id=%s",
-                        (
-                            self._mysql_dt(alert.updated_at), new_sev,
-                            json.dumps(alert.evidence), alert.explanation,
-                            alert.recommendation, existing_id,
-                        ),
-                    )
-                    conn.commit()
-                    alert.alert_id = existing_id
-                    alert.severity = new_sev
-                    return alert
-                cur.execute(
-                    "INSERT INTO saffron_security.security_alerts "
-                    "(alert_id, fingerprint, created_at, updated_at, severity, title, database_id, "
-                    "resource, evidence_json, explanation, recommendation, status, source) "
-                    "VALUES (%s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s, %s)",
-                    (
-                        alert.alert_id, alert.fingerprint,
-                        self._mysql_dt(alert.created_at), self._mysql_dt(alert.updated_at),
-                        alert.severity, alert.title, alert.database_id, alert.resource,
-                        json.dumps(alert.evidence), alert.explanation, alert.recommendation,
-                        alert.status, alert.source,
-                    ),
-                )
-            conn.commit()
-            return alert
-        return self._with_conn(_run)
-
-    def list_alerts(
-        self,
-        *,
-        severity: str | None = None,
-        status: str | None = None,
-        limit: int = 100,
-    ) -> list[SecurityAlertRecord]:
-        def _run(conn):
-            clauses, params = [], []
-            if severity is not None:
-                clauses.append("severity = %s")
-                params.append(severity)
-            if status is not None:
-                clauses.append("status = %s")
-                params.append(status)
-            where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
-            params.append(limit)
-            with conn.cursor() as cur:
-                cur.execute(
-                    f"SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
-                    f"database_id, resource, evidence_json, explanation, recommendation, status, "
-                    f"source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
-                    f"FROM saffron_security.security_alerts {where} "
-                    f"ORDER BY CASE severity WHEN 'CRITICAL' THEN 0 WHEN 'HIGH' THEN 1 WHEN 'MEDIUM' THEN 2 ELSE 3 END, "
-                    f"updated_at DESC LIMIT %s",
-                    params,
-                )
-                rows = cur.fetchall()
-            return [_row_to_alert(r) for r in rows]
-        return self._with_conn(_run)
-
-    def get_alert(self, alert_id: str) -> SecurityAlertRecord | None:
-        def _run(conn):
-            with conn.cursor() as cur:
-                cur.execute(
-                    "SELECT alert_id, fingerprint, created_at, updated_at, severity, title, "
-                    "database_id, resource, evidence_json, explanation, recommendation, status, "
-                    "source, acknowledged_by, acknowledged_at, resolved_by, resolved_at, resolution_note "
-                    "FROM saffron_security.security_alerts WHERE alert_id = %s",
-                    (alert_id,),
-                )
-                row = cur.fetchone()
-            return _row_to_alert(row) if row else None
-        return self._with_conn(_run)
-
-    def update_alert_status(
-        self,
-        alert_id: str,
-        *,
-        status: str,
-        actor: str,
-        note: str | None = None,
-    ) -> SecurityAlertRecord:
-        def _run(conn):
-            now = self._mysql_dt(utc_now())
-            with conn.cursor() as cur:
-                if status == "ACKNOWLEDGED":
-                    cur.execute(
-                        "UPDATE saffron_security.security_alerts "
-                        "SET status=%s, updated_at=%s, acknowledged_by=%s, acknowledged_at=%s "
-                        "WHERE alert_id=%s",
-                        (status, now, actor, now, alert_id),
-                    )
-                elif status == "RESOLVED":
-                    cur.execute(
-                        "UPDATE saffron_security.security_alerts "
-                        "SET status=%s, updated_at=%s, resolved_by=%s, resolved_at=%s, resolution_note=%s "
-                        "WHERE alert_id=%s",
-                        (status, now, actor, now, note, alert_id),
-                    )
-                else:
-                    raise ValueError(f"Unsupported alert status: {status}")
-                if cur.rowcount == 0:
-                    raise KeyError(f"Alert not found: {alert_id}")
-            conn.commit()
-            updated = self.get_alert(alert_id)
-            assert updated is not None
-            return updated
         return self._with_conn(_run)
 
     def create_break_glass_request(

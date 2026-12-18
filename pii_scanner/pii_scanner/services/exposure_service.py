@@ -27,13 +27,12 @@ import pymysql
 from ..adapters.base import AbstractAdapter
 from ..adapters.mysql import MySQLAdapter
 from ..adapters.postgres import PostgresAdapter
-from ..auth import AuthSession, require_roles
+from ..auth import AuthSession, append_session_audit, require_roles
 from ..config import get_role_password, load_user_roster
 from ..crypto import compute_hmac_token, mask_hmac_display
 from ..detectors.freetext import _extract_json_strings
 from ..detectors.luhn import luhn_check
 from ..security_store import (
-    AuditEventRecord,
     ExposureCardRecord,
     ExposureSnapshotRecord,
     SecurityStore,
@@ -44,7 +43,6 @@ from ..security_store import (
 logger = logging.getLogger(__name__)
 
 _CARD_REGEX = re.compile(r"\b(?:\d[ -]?){12,18}\d\b")
-_CARD_CANDIDATE_RE = re.compile(r"\d[\d \-]{10,17}\d")
 _SEP_RE = re.compile(r"[ \-]")
 
 LOCATION_LABELS: dict[str, str] = {
@@ -204,7 +202,8 @@ class ExposureMapService:
             cards=card_records,
         )
         self._store.save_exposure_snapshot(snap)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="EXPOSURE_SCAN_COMPLETED",
             severity="INFO" if overall_loc_status == "MASKED" else "HIGH",
@@ -464,35 +463,6 @@ class ExposureMapService:
             user=use_user,
             password=use_pw,
         )
-
-    def _audit(
-        self,
-        session: AuthSession,
-        *,
-        event_type: str,
-        severity: str,
-        database_id: str,
-        resource: str,
-        outcome: str,
-        details: dict[str, Any],
-    ) -> None:
-        try:
-            self._store.append_audit_event(
-                AuditEventRecord(
-                    event_id=new_id("AUD"),
-                    ts=utc_now(),
-                    actor=session.username,
-                    actor_role=session.role,
-                    event_type=event_type,
-                    severity=severity,
-                    database_id=database_id,
-                    resource=resource,
-                    outcome=outcome,
-                    details=details,
-                )
-            )
-        except Exception as exc:
-            logger.debug("Exposure audit skipped: %s", exc)
 
 
 def _aggregate_protection_status(statuses: list[str]) -> str:

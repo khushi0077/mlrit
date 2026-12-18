@@ -8,7 +8,7 @@ subclass and registering it in cli.py – no changes to the scanner.
 from __future__ import annotations
 
 import abc
-from typing import Generator, Iterator
+from typing import Iterator
 
 
 class ColumnInfo:
@@ -38,8 +38,6 @@ class AbstractAdapter(abc.ABC):
     Implementations MUST NOT issue any DML or DDL statements.
     """
 
-    # ── schema discovery ────────────────────────────────────────────────────
-
     @abc.abstractmethod
     def list_tables(self) -> list[str]:
         """Return all user-visible table names in the connected database."""
@@ -47,8 +45,6 @@ class AbstractAdapter(abc.ABC):
     @abc.abstractmethod
     def list_columns(self, table: str) -> list[ColumnInfo]:
         """Return column metadata for *table* in definition order."""
-
-    # ── data streaming ──────────────────────────────────────────────────────
 
     @abc.abstractmethod
     def stream_column_values(
@@ -72,8 +68,6 @@ class AbstractAdapter(abc.ABC):
             Values are NEVER logged or written to any file.
         """
 
-    # ── convenience ─────────────────────────────────────────────────────────
-
     def row_count(self, table: str) -> int:
         """Return the total number of rows in *table*."""
         raise NotImplementedError
@@ -82,7 +76,6 @@ class AbstractAdapter(abc.ABC):
     def close(self) -> None:
         """Close the database connection."""
 
-    # Context-manager support
     def __enter__(self) -> "AbstractAdapter":
         return self
 

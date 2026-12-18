@@ -25,10 +25,10 @@ import pymysql
 
 from .config import get_role_password, load_user_roster
 from .security_store import (
-    AuditEventRecord,
     MySQLSecurityStore,
     PostgresSecurityStore,
     SecurityStore,
+    append_audit_safe,
     new_id,
     utc_now,
 )
@@ -163,7 +163,7 @@ def require_roles(
     """Enforce backend RBAC. Audits denied attempts before raising."""
     if session is None or not isinstance(session, AuthSession) or not session.is_verified:
         if store is not None:
-            _best_effort_audit(
+            append_audit_safe(
                 store,
                 actor="anonymous",
                 actor_role="NONE",
@@ -178,7 +178,7 @@ def require_roles(
 
     if session.role not in allowed_roles:
         if store is not None:
-            _best_effort_audit(
+            append_audit_safe(
                 store,
                 actor=session.username,
                 actor_role=session.role,
@@ -198,35 +198,29 @@ def require_roles(
     return session
 
 
-def _best_effort_audit(
+def append_session_audit(
     store: SecurityStore,
+    session: AuthSession,
     *,
-    actor: str,
-    actor_role: str,
     event_type: str,
     severity: str,
-    database_id: str,
     resource: str,
     outcome: str,
     details: dict[str, Any] | None = None,
+    database_id: str | None = None,
 ) -> None:
-    try:
-        store.append_audit_event(
-            AuditEventRecord(
-                event_id=new_id("AUD"),
-                ts=utc_now(),
-                actor=actor,
-                actor_role=actor_role,
-                event_type=event_type,
-                severity=severity,
-                database_id=database_id,
-                resource=resource,
-                outcome=outcome,
-                details=details or {},
-            )
-        )
-    except Exception as exc:  # pragma: no cover - never suppress primary error
-        logger.debug("Audit write skipped: %s", exc)
+    """Record a best-effort audit event attributed to *session*."""
+    append_audit_safe(
+        store,
+        actor=session.username,
+        actor_role=session.role,
+        event_type=event_type,
+        severity=severity,
+        database_id=database_id or session.db_backend,
+        resource=resource,
+        outcome=outcome,
+        details=details,
+    )
 
 
 class AuthService:
@@ -487,13 +481,11 @@ class AuthService:
     def _audit_success_login(self, session: AuthSession) -> None:
         try:
             store = self.get_store(session)
-            _best_effort_audit(
+            append_session_audit(
                 store,
-                actor=session.username,
-                actor_role=session.role,
+                session,
                 event_type="LOGIN_SUCCESS",
                 severity="INFO",
-                database_id=session.db_backend,
                 resource="auth",
                 outcome="SUCCESS",
                 details={"auth_source": session.auth_source},
@@ -503,7 +495,7 @@ class AuthService:
 
     def _audit_failed_login(self, username: str, db_backend: str, reason: str) -> None:
         if self._offline_store is not None:
-            _best_effort_audit(
+            append_audit_safe(
                 self._offline_store,
                 actor=username or "anonymous",
                 actor_role="UNKNOWN",
@@ -515,24 +507,20 @@ class AuthService:
                 details={"reason": reason},
             )
             return
-        # When live DB roles exist, use a lightweight privileged audit append if configured,
-        # never exposing credentials to the caller.
+        # When live DB roles exist, log via privileged append without exposing credentials.
         try:
             store = self._privileged_audit_store(db_backend)
             if store is not None:
-                store.append_audit_event(
-                    AuditEventRecord(
-                        event_id=new_id("AUD"),
-                        ts=utc_now(),
-                        actor=username or "anonymous",
-                        actor_role="UNKNOWN",
-                        event_type="LOGIN_FAILED",
-                        severity="MEDIUM",
-                        database_id=db_backend,
-                        resource="auth",
-                        outcome="DENIED",
-                        details={"reason": reason},
-                    )
+                append_audit_safe(
+                    store,
+                    actor=username or "anonymous",
+                    actor_role="UNKNOWN",
+                    event_type="LOGIN_FAILED",
+                    severity="MEDIUM",
+                    database_id=db_backend,
+                    resource="auth",
+                    outcome="DENIED",
+                    details={"reason": reason},
                 )
         except Exception as exc:
             logger.debug("Failed-login DB audit skipped: %s", exc)

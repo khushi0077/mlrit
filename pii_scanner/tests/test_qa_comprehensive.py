@@ -18,26 +18,20 @@ import pytest
 import yaml
 
 from pii_scanner import config
-from pii_scanner.alerts.ai_analyzer import AIAnalyzer
-from pii_scanner.alerts.sanitizer import SanitizationError, build_sanitised_bundle, sanitize_and_validate_outbound
+from pii_scanner.alerts.sanitizer import build_sanitised_bundle, sanitize_and_validate_outbound
 from pii_scanner.alerts.service import SecurityAlertService
-from pii_scanner.auth import AuthService, AuthenticationError, AuthorizationError, AuthSession, require_roles
-from pii_scanner.crypto import compute_hmac_token, mask_hmac_display
+from pii_scanner.auth import AuthService, AuthorizationError, AuthSession, require_roles
 from pii_scanner.detectors.freetext import FreeTextScanner, _extract_json_strings
 from pii_scanner.detectors.regex_detector import RegexDetector
 from pii_scanner.evaluate import run_evaluate
-from pii_scanner.masking.apply import _secrets, redact_secrets
+from pii_scanner.masking.apply import _secrets
 from pii_scanner.masking.generators.base import CatalogEntry
 from pii_scanner.masking.generators.mysql import MySQLSQLGenerator
 from pii_scanner.masking.generators.postgres import PostgresSQLGenerator
 from pii_scanner.masking.policy import PolicyResolver
 from pii_scanner.security_store import (
     AuditEventRecord,
-    BreakGlassGrantRecord,
     BreakGlassRequestRecord,
-    ExposureCardRecord,
-    ExposureSnapshotRecord,
-    MaskingHistoryRecord,
     MemorySecurityStore,
     ScanHistoryRecord,
     new_id,
@@ -45,8 +39,8 @@ from pii_scanner.security_store import (
 )
 from pii_scanner.services.admin_service import AdminService
 from pii_scanner.services.break_glass_service import BreakGlassError, BreakGlassService
-from pii_scanner.services.exposure_service import ExposureMapService, extract_valid_cards
-from pii_scanner.services.query_service import QueryService, SQLGuard, SQLValidationError
+from pii_scanner.services.exposure_service import extract_valid_cards
+from pii_scanner.services.query_service import SQLGuard, SQLValidationError
 
 
 @pytest.fixture(scope="module")

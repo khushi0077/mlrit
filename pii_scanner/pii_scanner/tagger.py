@@ -17,7 +17,6 @@ from __future__ import annotations
 from typing import Any
 
 from .detectors.base import DetectorHit
-from .detectors.column_hint import is_safe_column
 
 _PRIORITY: dict[str, int] = {
     "PII_HIGH": 1,

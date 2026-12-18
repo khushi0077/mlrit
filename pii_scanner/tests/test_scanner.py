@@ -12,8 +12,6 @@ from __future__ import annotations
 
 from typing import Iterator
 
-import pytest
-
 from pii_scanner.adapters.base import AbstractAdapter, ColumnInfo
 from pii_scanner.scanner import run_scan
 from pathlib import Path

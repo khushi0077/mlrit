@@ -13,7 +13,7 @@ from pii_scanner.adapters.base import AbstractAdapter, ColumnInfo
 from pii_scanner.auth import AuthService, AuthorizationError
 from pii_scanner.crypto import compute_hmac_token
 from pii_scanner.security_store import MemorySecurityStore
-from pii_scanner.services.exposure_service import ExposureMapService, extract_valid_cards
+from pii_scanner.services.exposure_service import ExposureMapService
 
 
 def _policy() -> dict:

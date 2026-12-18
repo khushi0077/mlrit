@@ -20,12 +20,8 @@ from pii_scanner import config
 from pii_scanner.alerts.service import SecurityAlertService
 from pii_scanner.auth import AuthService, AuthenticationError, AuthorizationError, open_role_connection
 from pii_scanner.crypto import compute_hmac_token
-from pii_scanner.masking.apply import _mysql_checksum, _pg_checksum, redact_secrets, _secrets
+from pii_scanner.masking.apply import _mysql_checksum, _pg_checksum, _secrets
 from pii_scanner.security_store import new_id
-from pii_scanner.services.admin_service import AdminService
-from pii_scanner.services.break_glass_service import BreakGlassService
-from pii_scanner.services.exposure_service import ExposureMapService
-from pii_scanner.services.query_service import QueryService, SQLValidationError
 from pii_scanner.ui.app import SaffronCLIApp
 from pii_scanner.ui.console import UIRenderer
 

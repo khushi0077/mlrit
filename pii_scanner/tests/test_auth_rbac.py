@@ -7,8 +7,6 @@ from unittest.mock import MagicMock
 
 import pytest
 import yaml
-
-from pii_scanner import config
 from pii_scanner.auth import AuthService, AuthenticationError, AuthorizationError, require_roles
 from pii_scanner.security_store import MemorySecurityStore
 from pii_scanner.services.admin_service import AdminService

@@ -1,7 +1,5 @@
 """Tests for Luhn check and card-number detector."""
 
-import pytest
-
 from pii_scanner.detectors.luhn import luhn_check
 from pii_scanner.detectors.regex_detector import RegexDetector
 

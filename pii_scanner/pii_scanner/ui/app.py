@@ -115,18 +115,7 @@ class SaffronCLIApp:
                     self.ui.info("Logged out.")
                     return
                 if choice == "1":
-                    for backend in ("postgres", "mysql"):
-                        st = admin_svc.check_db_status(session, backend)
-                        self.ui.render_kv_panel(
-                            f"DB Status — {backend.upper()}",
-                            [
-                                ("Connected", st["connected"]),
-                                ("Masking Applied", st["masking_applied"]),
-                                ("Base Tables", st["tables_count"]),
-                                ("Role Views", st["views_count"]),
-                                ("Error", st["error"] or "None"),
-                            ],
-                        )
+                    self._render_db_statuses(session, admin_svc)
                 elif choice == "2":
                     nxt = self.ui.ask_text("Select database [postgres/mysql]", default=active_db).strip().lower()
                     if nxt in ("postgres", "mysql"):
@@ -154,6 +143,20 @@ class SaffronCLIApp:
                 self.ui.error(str(exc))
             except Exception as exc:
                 self.ui.error(f"Operation failed: {exc}")
+
+    def _render_db_statuses(self, session: AuthSession, admin_svc: AdminService) -> None:
+        for backend in ("postgres", "mysql"):
+            status = admin_svc.check_db_status(session, backend)
+            self.ui.render_kv_panel(
+                f"DB Status — {backend.upper()}",
+                [
+                    ("Connected", status["connected"]),
+                    ("Masking Applied", status["masking_applied"]),
+                    ("Base Tables", status["tables_count"]),
+                    ("Role Views", status["views_count"]),
+                    ("Error", status["error"] or "None"),
+                ],
+            )
 
     def _render_admin_dashboard(
         self,

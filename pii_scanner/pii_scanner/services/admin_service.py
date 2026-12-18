@@ -27,7 +27,7 @@ import yaml
 from .. import config
 from ..adapters.mysql import MySQLAdapter
 from ..adapters.postgres import PostgresAdapter
-from ..auth import AuthSession, open_role_connection, require_roles
+from ..auth import AuthSession, append_session_audit, open_role_connection, require_roles
 from ..masking.apply import ApplySummary, _execute_mysql, _execute_pg, _secrets, apply_mysql, apply_postgres
 from ..masking.audit import AuditSummary, audit_mysql, audit_postgres
 from ..masking.policy import PolicyResolver
@@ -205,7 +205,8 @@ class AdminService:
             columns=columns_meta,
         )
         self._safe_record_scan(rec)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="SCAN_COMPLETED",
             severity="INFO",
@@ -290,11 +291,11 @@ class AdminService:
         type_block[role_name] = updated
 
         config.save_policy(self._policy, policy_path=policy_path)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="POLICY_UPDATED",
             severity="MEDIUM",
-            database_id=session.db_backend,
             resource=f"policy.pii_type_rules.{pii_type}.{role_name}",
             outcome="SUCCESS",
             details={"before": previous, "after": updated},
@@ -325,20 +326,7 @@ class AdminService:
 
     def bootstrap_security_schema(self, db_backend: str) -> None:
         """Idempotently initialize `_saffron_sec` / `saffron_security` using host DDL credentials."""
-        db = db_backend.lower()
-        roles = self._policy.get("roles", [])
-        users = config.load_user_roster()
-        secrets = _secrets(self._settings)
-        conn = self._open_host_ddl_conn(db)
-        try:
-            if db == "postgres":
-                stmts = PostgresSecurityStore.bootstrap_statements(roles, users)
-                _execute_pg(conn, stmts, dry_run=False, secrets=secrets, fail_on_error=True)
-            else:
-                stmts = MySQLSecurityStore.bootstrap_statements(roles, users)
-                _execute_mysql(conn, stmts, dry_run=False, secrets=secrets, fail_on_error=True)
-        finally:
-            conn.close()
+        bootstrap_security_store(self._settings, self._policy, db_backend)
 
     def apply_masking(
         self,
@@ -380,7 +368,8 @@ class AdminService:
                 },
             )
             self._safe_record_masking(rec)
-            self._audit(
+            append_session_audit(
+                self._store,
                 session,
                 event_type="MASKING_APPLIED",
                 severity="INFO",
@@ -418,7 +407,8 @@ class AdminService:
             summary={"removed": True},
         )
         self._safe_record_masking(rec)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="MASKING_REMOVED",
             severity="HIGH",
@@ -461,7 +451,8 @@ class AdminService:
             },
         )
         self._safe_record_masking(rec)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="MASKING_AUDIT_COMPLETED" if summary.passed else "MASKING_INTEGRITY_FAILED",
             severity="INFO" if summary.passed else "CRITICAL",
@@ -491,22 +482,7 @@ class AdminService:
     # ── internal helpers ──────────────────────────────────────────────────────
 
     def _open_host_ddl_conn(self, db_backend: str):
-        if db_backend == "postgres":
-            return psycopg2.connect(
-                host=self._settings["pg_host"],
-                port=self._settings["pg_port"],
-                dbname=self._settings["pg_db"],
-                user=self._settings["pg_user"],
-                password=self._settings["pg_password"],
-            )
-        return pymysql.connect(
-            host=self._settings["mysql_host"],
-            port=self._settings["mysql_port"],
-            database=self._settings["mysql_db"],
-            user="root",
-            password=self._settings["mysql_root_password"],
-            charset="utf8mb4",
-        )
+        return _open_host_ddl_conn(self._settings, db_backend)
 
     def _safe_record_scan(self, rec: ScanHistoryRecord) -> None:
         try:
@@ -520,31 +496,43 @@ class AdminService:
         except Exception as exc:
             logger.debug("Masking history DB write skipped: %s", exc)
 
-    def _audit(
-        self,
-        session: AuthSession,
-        *,
-        event_type: str,
-        severity: str,
-        database_id: str,
-        resource: str,
-        outcome: str,
-        details: dict[str, Any],
-    ) -> None:
-        try:
-            self._store.append_audit_event(
-                AuditEventRecord(
-                    event_id=new_id("AUD"),
-                    ts=utc_now(),
-                    actor=session.username,
-                    actor_role=session.role,
-                    event_type=event_type,
-                    severity=severity,
-                    database_id=database_id,
-                    resource=resource,
-                    outcome=outcome,
-                    details=details,
-                )
-            )
-        except Exception as exc:
-            logger.debug("Audit write skipped: %s", exc)
+
+def _open_host_ddl_conn(settings: dict[str, Any], db_backend: str):
+    if db_backend == "postgres":
+        return psycopg2.connect(
+            host=settings["pg_host"],
+            port=settings["pg_port"],
+            dbname=settings["pg_db"],
+            user=settings["pg_user"],
+            password=settings["pg_password"],
+        )
+    return pymysql.connect(
+        host=settings["mysql_host"],
+        port=settings["mysql_port"],
+        database=settings["mysql_db"],
+        user="root",
+        password=settings["mysql_root_password"],
+        charset="utf8mb4",
+    )
+
+
+def bootstrap_security_store(
+    settings: dict[str, Any],
+    policy: dict[str, Any],
+    db_backend: str,
+) -> None:
+    """Idempotently provision oversight schemas/routines using host DDL credentials."""
+    db = db_backend.lower()
+    roles = policy.get("roles", [])
+    users = config.load_user_roster()
+    secrets = _secrets(settings)
+    conn = _open_host_ddl_conn(settings, db)
+    try:
+        if db == "postgres":
+            stmts = PostgresSecurityStore.bootstrap_statements(roles, users)
+            _execute_pg(conn, stmts, dry_run=False, secrets=secrets, fail_on_error=True)
+        else:
+            stmts = MySQLSecurityStore.bootstrap_statements(roles, users)
+            _execute_mysql(conn, stmts, dry_run=False, secrets=secrets, fail_on_error=True)
+    finally:
+        conn.close()

@@ -14,10 +14,9 @@ from typing import Any
 
 import yaml
 
-from ..auth import AuthSession, require_roles
+from ..auth import AuthSession, append_session_audit, require_roles
 from ..masking.policy import PolicyResolver
 from ..security_store import (
-    AuditEventRecord,
     BreakGlassGrantRecord,
     BreakGlassRequestRecord,
     SecurityStore,
@@ -136,7 +135,8 @@ class BreakGlassService:
             column_name=col,
             justification=just,
         )
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="BREAK_GLASS_REQUESTED",
             severity="MEDIUM",
@@ -221,7 +221,8 @@ class BreakGlassService:
         if req is None:
             raise BreakGlassError(f"Break-glass request not found: {request_id}")
         if req.requesting_user == session.username:
-            self._audit(
+            append_session_audit(
+                self._store,
                 session,
                 event_type="BREAK_GLASS_SELF_APPROVAL_BLOCKED",
                 severity="HIGH",
@@ -241,7 +242,8 @@ class BreakGlassService:
             grant_id=new_id("BGG"),
         )
         assert grant is not None
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="BREAK_GLASS_APPROVED",
             severity="HIGH",
@@ -278,7 +280,8 @@ class BreakGlassService:
             approve=False,
             decision_note=reason,
         )
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="BREAK_GLASS_REJECTED",
             severity="MEDIUM",
@@ -302,7 +305,8 @@ class BreakGlassService:
         grant = self._store.revoke_break_glass_grant(
             grant_id=grant_id, revoker=session.username
         )
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="BREAK_GLASS_REVOKED",
             severity="HIGH",
@@ -322,7 +326,8 @@ class BreakGlassService:
         try:
             expired = self._store.sync_expired_grants()
             for g in expired:
-                self._audit(
+                append_session_audit(
+                    self._store,
                     session,
                     event_type="BREAK_GLASS_EXPIRED",
                     severity="INFO",
@@ -348,32 +353,3 @@ class BreakGlassService:
         raise BreakGlassError(
             f"No scan catalog found for {db_backend}. An Admin must run a PII scan first."
         )
-
-    def _audit(
-        self,
-        session: AuthSession,
-        *,
-        event_type: str,
-        severity: str,
-        database_id: str,
-        resource: str,
-        outcome: str,
-        details: dict[str, Any],
-    ) -> None:
-        try:
-            self._store.append_audit_event(
-                AuditEventRecord(
-                    event_id=new_id("AUD"),
-                    ts=utc_now(),
-                    actor=session.username,
-                    actor_role=session.role,
-                    event_type=event_type,
-                    severity=severity,
-                    database_id=database_id,
-                    resource=resource,
-                    outcome=outcome,
-                    details=details,
-                )
-            )
-        except Exception as exc:
-            logger.debug("Break-glass audit skipped: %s", exc)

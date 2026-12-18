@@ -13,7 +13,6 @@ Usage:
 from __future__ import annotations
 
 import logging
-import sys
 from pathlib import Path
 
 import click
@@ -24,7 +23,6 @@ from .adapters.postgres import PostgresAdapter
 from .evaluate import run_evaluate
 from .scanner import run_scan
 
-# ── logging setup ────────────────────────────────────────────────────────────
 logging.basicConfig(
     level=logging.INFO,
     format="%(asctime)s  %(levelname)-8s  %(name)s  %(message)s",
@@ -200,31 +198,8 @@ def apply_cmd(ctx: click.Context, db: str, dry_run: bool, catalog: str | None) -
     else:
         apply_mysql(s, p, cat_path, dry_run=dry_run)
     if not dry_run:
-        from .security_store import MySQLSecurityStore, PostgresSecurityStore
-        from .masking.apply import _execute_mysql, _execute_pg, _secrets
-        roles = p.get("roles", [])
-        users = config.load_user_roster()
-        secrets = _secrets(s)
-        if db.lower() == "postgres":
-            import psycopg2 as _pg
-            conn = _pg.connect(
-                host=s["pg_host"], port=s["pg_port"], dbname=s["pg_db"],
-                user=s["pg_user"], password=s["pg_password"],
-            )
-            try:
-                _execute_pg(conn, PostgresSecurityStore.bootstrap_statements(roles, users), False, secrets, fail_on_error=True)
-            finally:
-                conn.close()
-        else:
-            import pymysql as _my
-            conn = _my.connect(
-                host=s["mysql_host"], port=s["mysql_port"], database=s["mysql_db"],
-                user="root", password=s["mysql_root_password"], charset="utf8mb4",
-            )
-            try:
-                _execute_mysql(conn, MySQLSecurityStore.bootstrap_statements(roles, users), False, secrets, fail_on_error=True)
-            finally:
-                conn.close()
+        from .services.admin_service import bootstrap_security_store
+        bootstrap_security_store(s, p, db)
         print(f"\nDone.  Masking applied on {db.lower()}.\n")
 
 

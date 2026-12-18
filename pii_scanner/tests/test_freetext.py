@@ -2,8 +2,6 @@
 
 import json
 
-import pytest
-
 from pii_scanner.detectors.freetext import FreeTextScanner, _extract_json_strings
 
 _RULES: dict = {

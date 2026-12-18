@@ -27,6 +27,8 @@ class MaskingAction:
 
 _REVEAL  = MaskingAction("REVEAL",  None, "NULL")
 _REVIEW_REDACT = MaskingAction("REDACT", None, "'[REVIEW]'")
+_IDENTIFIER_TYPES = frozenset({"CUSTOMER_ID", "ACCOUNT_NUMBER", "TRANSACTION_ID"})
+_STRICTNESS = {"REDACT": 0, "HASH": 1, "PARTIAL": 2, "REVEAL": 3}
 
 
 class PolicyResolver:
@@ -49,6 +51,23 @@ class PolicyResolver:
     def role_config(self, role: str) -> dict:
         return self._roles[role]
 
+    def _strictest_pii_rule(
+        self, role: str, pii_types: list[str], default_redact: str
+    ) -> MaskingAction | None:
+        best: MaskingAction | None = None
+        for pii_type in pii_types:
+            type_rule = self._pii_rules.get(pii_type, {}).get(role)
+            if type_rule is None:
+                continue
+            candidate = MaskingAction(
+                type_rule.get("action", "REDACT"),
+                type_rule.get("format"),
+                type_rule.get("redact_as", default_redact),
+            )
+            if best is None or _STRICTNESS.get(candidate.action, 0) < _STRICTNESS.get(best.action, 0):
+                best = candidate
+        return best
+
     def resolve(
         self,
         role: str,
@@ -59,45 +78,25 @@ class PolicyResolver:
         """Return the MaskingAction for a column given its role, tag and types.
 
         Resolution order (first match wins):
-          1. content_kind overrides (free_text / json policy)
-          2. Per-pii_type rule for the strictest PII type
-          3. Tag default
-          4. Role default_action
+          1. Identifier-type rules (e.g. join keys keep consistent action across TEXT columns)
+          2. content_kind overrides (free_text / json policy)
+          3. Strictest per-pii_type rule (REDACT > HASH > PARTIAL > REVEAL)
+          4. Tag default / Role default_action
         """
         role_cfg = self._roles.get(role, {})
         default_redact = role_cfg.get("redact_as", "'[REDACTED]'")
 
-        # Admin always reveals (unless a per-type override exists)
         if role == "Admin":
             return _REVEAL
 
-        # REVIEW tag: always redact for non-Admin
         if tag == "REVIEW":
             return _REVIEW_REDACT
 
-        # Identifier-type rules take precedence over content_kind overrides:
-        # join keys like customer/account/transaction IDs get their per-type
-        # action (REVEAL for Support, HASH for Analyst) even when the column
-        # was classified as free text by the scanner.
-        _IDENTIFIER_TYPES = {"CUSTOMER_ID", "ACCOUNT_NUMBER", "TRANSACTION_ID"}
-        _STRICTNESS = {"REDACT": 0, "HASH": 1, "PARTIAL": 2, "REVEAL": 3}
         if pii_types and set(pii_types) <= _IDENTIFIER_TYPES:
-            best: MaskingAction | None = None
-            for pii_type in pii_types:
-                type_rule = self._pii_rules.get(pii_type, {}).get(role)
-                if type_rule is None:
-                    continue
-                candidate = MaskingAction(
-                    type_rule.get("action", "REDACT"),
-                    type_rule.get("format"),
-                    type_rule.get("redact_as", default_redact),
-                )
-                if best is None or _STRICTNESS.get(candidate.action, 0) < _STRICTNESS.get(best.action, 0):
-                    best = candidate
+            best = self._strictest_pii_rule(role, pii_types, default_redact)
             if best is not None:
                 return best
 
-        # content_kind override
         if content_kind == "json":
             action_str = self._json_pol.get(role, "REDACT_ALL")
             return MaskingAction(action_str, None, "'[CONTENT REDACTED]'")
@@ -108,26 +107,10 @@ class PolicyResolver:
                 return MaskingAction("MASK_IN_PLACE", None, "'[CONTENT REDACTED]'")
             return MaskingAction("REDACT_ALL", None, "'[CONTENT REDACTED]'")
 
-        # Structured column: pick the strictest pii_type rule
-        # Strictness order for action: REDACT > HASH > PARTIAL > REVEAL
-        _strictness = {"REDACT": 0, "HASH": 1, "PARTIAL": 2, "REVEAL": 3}
-
-        best: MaskingAction | None = None
-        for pii_type in pii_types:
-            type_rule = self._pii_rules.get(pii_type, {}).get(role)
-            if type_rule is None:
-                continue
-            action = type_rule.get("action", "REDACT")
-            fmt = type_rule.get("format")
-            redact_as = type_rule.get("redact_as", default_redact)
-            candidate = MaskingAction(action, fmt, redact_as)
-            if best is None or _strictness.get(action, 0) < _strictness.get(best.action, 0):
-                best = candidate
-
+        best = self._strictest_pii_rule(role, pii_types, default_redact)
         if best is not None:
             return best
 
-        # Tag default
         tag_rule = self._tag_defaults.get(tag, {}).get(role)
         if tag_rule:
             if isinstance(tag_rule, dict):
@@ -138,6 +121,5 @@ class PolicyResolver:
                 )
             return MaskingAction(tag_rule, None, default_redact)
 
-        # Role default
         default = role_cfg.get("default_action", "REDACT")
         return MaskingAction(default, None, default_redact)

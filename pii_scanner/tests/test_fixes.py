@@ -17,14 +17,11 @@ from __future__ import annotations
 import time
 from typing import Iterator
 
-import pytest
-
 from pii_scanner.adapters.base import AbstractAdapter, ColumnInfo
 from pii_scanner.detectors.column_hint import detect_column_hint, is_safe_column
-from pii_scanner.detectors.freetext import FreeTextScanner, _build_word_index
+from pii_scanner.detectors.freetext import FreeTextScanner
 from pii_scanner.detectors.regex_detector import RegexDetector
 from pii_scanner.scanner import run_scan
-from pii_scanner.tagger import assign_tag
 
 from pathlib import Path
 import tempfile

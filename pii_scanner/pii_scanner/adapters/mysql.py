@@ -44,8 +44,6 @@ class MySQLAdapter(AbstractAdapter):
         with self._conn.cursor() as cur:
             cur.execute("SET SESSION TRANSACTION READ ONLY")
 
-    # ── schema discovery ────────────────────────────────────────────────────
-
     def list_tables(self) -> list[str]:
         """Return all base table names in the current database."""
         with self._conn.cursor() as cur:
@@ -83,8 +81,6 @@ class MySQLAdapter(AbstractAdapter):
                 for row in cur.fetchall()
             ]
 
-    # ── data streaming ──────────────────────────────────────────────────────
-
     def stream_column_values(
         self,
         table: str,
@@ -115,7 +111,6 @@ class MySQLAdapter(AbstractAdapter):
                 rows = cur.fetchall()
                 if not rows:
                     break
-                # Cast every value to str (or leave None)
                 yield [
                     str(row[0]) if row[0] is not None else None
                     for row in rows
@@ -123,8 +118,6 @@ class MySQLAdapter(AbstractAdapter):
                 if batch_size <= 0:
                     break
                 offset += batch_size
-
-    # ── convenience ─────────────────────────────────────────────────────────
 
     def row_count(self, table: str) -> int:
         with self._conn.cursor() as cur:

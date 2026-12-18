@@ -13,7 +13,6 @@ from __future__ import annotations
 
 import re
 
-import pytest
 import yaml
 
 from pii_scanner.masking.apply import _secrets, redact_secrets

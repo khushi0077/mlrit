@@ -28,18 +28,11 @@ import yaml
 
 from ..detectors.freetext import FreeTextScanner, _extract_json_strings
 from ..detectors.regex_detector import RegexDetector
-from .apply import _load_catalog
+from .apply import _NAME_SOURCE_COLUMNS, _load_catalog, load_name_set
 from .generators.base import CatalogEntry
 from .policy import PolicyResolver
 
 logger = logging.getLogger(__name__)
-
-_NAME_SOURCE_COLUMNS: list[tuple[str, str]] = [
-    ("customers", "cust_nm"),
-    ("customers", "pita_nm"),
-    ("cards", "NAME_ON_CARD"),
-    ("accounts", "nominee_nm"),
-]
 
 _MASK_ACTIONS = {"PARTIAL", "HASH", "REDACT", "REDACT_ALL", "MASK_IN_PLACE"}
 
@@ -236,36 +229,6 @@ def _mysql_stream(conn, schema: str):
     return stream
 
 
-def _load_name_set_pg(conn) -> frozenset[str]:
-    names: set[str] = set()
-    for table, column in _NAME_SOURCE_COLUMNS:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f'SELECT "{column}"::text FROM public."{table}"')
-                for (v,) in cur.fetchall():
-                    if v and len(v.strip()) > 1:
-                        names.add(v.strip().lower())
-        except Exception as exc:  # pragma: no cover - column may be absent
-            if not getattr(conn, "autocommit", True):
-                conn.rollback()
-            logger.debug("name source skipped %s.%s: %s", table, column, exc)
-    return frozenset(names)
-
-
-def _load_name_set_mysql(conn) -> frozenset[str]:
-    names: set[str] = set()
-    for table, column in _NAME_SOURCE_COLUMNS:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT `{column}` FROM saffron_bank.`{table}`")
-                for (v,) in cur.fetchall():
-                    if v and len(str(v).strip()) > 1:
-                        names.add(str(v).strip().lower())
-        except Exception as exc:  # pragma: no cover
-            logger.debug("name source skipped %s.%s: %s", table, column, exc)
-    return frozenset(names)
-
-
 @dataclass
 class AuditSummary:
     """Structured residual-PII audit summary across restricted roles."""
@@ -311,7 +274,7 @@ def audit_postgres(
     findings_by_role: dict[str, dict[str, dict[str, int]]] = {}
     total_residual = 0
     try:
-        name_set = _load_name_set_pg(conn)
+        name_set = load_name_set(conn, "postgres")
 
         print("\n  PostgreSQL residual-PII audit (Phase 1 detectors)")
         print("  " + "─" * 60)
@@ -367,7 +330,7 @@ def audit_mysql(
     findings_by_role: dict[str, dict[str, dict[str, int]]] = {}
     total_residual = 0
     try:
-        name_set = _load_name_set_mysql(conn)
+        name_set = load_name_set(conn, "mysql")
 
         print("\n  MySQL residual-PII audit (Phase 1 detectors)")
         print("  " + "─" * 60)

@@ -34,8 +34,6 @@ def _get_patterns(rules: dict[str, Any]) -> dict[str, re.Pattern[str]]:
     return _compiled_cache[key]
 
 
-# ── overlap helpers ───────────────────────────────────────────────────────────
-
 def _strip_separators(value: str) -> str:
     return re.sub(r"[ \-]", "", value)
 
@@ -56,8 +54,6 @@ def _has_upi_handle(value: str, upi_handles: list[str]) -> bool:
     handle = value.split("@")[-1].lower()
     return handle in {h.lower() for h in upi_handles}
 
-
-# ── per-value overlap resolver ────────────────────────────────────────────────
 
 def _resolve_overlaps(
     value: str,
@@ -98,8 +94,6 @@ def _resolve_overlaps(
 
     return raw_matches
 
-
-# ── main entry point ──────────────────────────────────────────────────────────
 
 class RegexDetector:
     """Applies all regex rules to batches of values for one column."""
@@ -177,11 +171,8 @@ class RegexDetector:
             min_count: int = det.get("min_count", 1)
             pii_type: str = det["pii_type"]
             base_tag: str = det["tag"]
-            below_tag: str = det.get("below_threshold_tag", "REVIEW")
 
-            if is_freetext:
-                assigned_tag = base_tag
-            elif validated or match_count >= min_count:
+            if is_freetext or validated or match_count >= min_count:
                 assigned_tag = base_tag
             else:
                 assigned_tag = "REVIEW"

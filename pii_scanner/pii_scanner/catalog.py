@@ -7,7 +7,7 @@ written here; only counts, rates, detector names, and tags appear.
 from __future__ import annotations
 
 import logging
-from dataclasses import asdict, dataclass
+from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
@@ -47,7 +47,7 @@ def build_evidence(hits: list[DetectorHit]) -> list[dict[str, Any]]:
                 "match_rate": round(h.match_rate, 4),
                 "validated": h.validated,
                 "content_kind": h.content_kind,
-                "note": h.evidence,  # already a safe string
+                "note": h.evidence,
             }
         )
     return out

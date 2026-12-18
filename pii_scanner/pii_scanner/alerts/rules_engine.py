@@ -14,7 +14,6 @@ from typing import Any
 from ..detectors.column_hint import is_safe_column
 from ..security_store import (
     AuditEventRecord,
-    BreakGlassGrantRecord,
     BreakGlassRequestRecord,
     ExposureSnapshotRecord,
     MaskingHistoryRecord,
@@ -44,7 +43,6 @@ def evaluate_deterministic_rules(
 
     audit_events = store.list_audit_events(limit=500)
     bg_requests = store.list_break_glass_requests(limit=500)
-    bg_grants = store.list_break_glass_grants(limit=500)
     masking_runs = store.list_masking_history(database_id=database_id, limit=20)
     scan_runs = store.list_scan_history(database_id=database_id, limit=10)
     exposure_snaps = store.list_exposure_snapshots(database_id=database_id, limit=10)

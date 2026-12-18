@@ -21,7 +21,6 @@ from pii_scanner.security_store import (
     MaskingHistoryRecord,
     MemorySecurityStore,
     ScanHistoryRecord,
-    new_id,
     utc_now,
 )
 

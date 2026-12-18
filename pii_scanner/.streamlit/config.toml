@@ -1,0 +1,49 @@
+[server]
+address = "127.0.0.1"
+port = 8501
+headless = true
+
+[browser]
+gatherUsageStats = false
+
+[theme]
+base = "light"
+primaryColor = "#2563EB"
+backgroundColor = "#F4F7FB"
+secondaryBackgroundColor = "#F8FAFC"
+textColor = "#172B4D"
+borderColor = "#DCE5EF"
+dataframeBorderColor = "#DCE5EF"
+dataframeHeaderBackgroundColor = "#F8FAFC"
+dataframeHeaderTextColor = "#172B4D"
+showWidgetBorder = true
+showSidebarBorder = true
+baseRadius = "0.625rem"
+buttonRadius = "0.5rem"
+baseFontSize = 16
+headingFontSizes = ["2rem", "1.5rem", "1.1875rem"]
+codeBackgroundColor = "#F8FAFC"
+codeTextColor = "#17365D"
+redColor = "#DC2626"
+orangeColor = "#D97706"
+yellowColor = "#C58B25"
+greenColor = "#059669"
+blueColor = "#2563EB"
+redBackgroundColor = "#FEF2F2"
+orangeBackgroundColor = "#FFFBEB"
+yellowBackgroundColor = "#FFFBEB"
+greenBackgroundColor = "#ECFDF5"
+blueBackgroundColor = "#EFF6FF"
+redTextColor = "#B91C1C"
+orangeTextColor = "#B45309"
+yellowTextColor = "#92400E"
+greenTextColor = "#047857"
+blueTextColor = "#1D4ED8"
+chartCategoricalColors = ["#2563EB", "#059669", "#0D9488", "#C58B25", "#D97706", "#DC2626"]
+
+[theme.sidebar]
+primaryColor = "#2563EB"
+backgroundColor = "#FFFFFF"
+secondaryBackgroundColor = "#F8FAFC"
+textColor = "#172B4D"
+borderColor = "#DCE5EF"

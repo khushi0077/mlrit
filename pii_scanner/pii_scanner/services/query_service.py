@@ -19,10 +19,10 @@ from typing import Any
 
 import yaml
 
-from ..auth import AuthSession, open_role_connection, require_roles
+from ..auth import AuthSession, append_session_audit, open_role_connection, require_roles
 from ..masking.generators.base import PK_MAP
 from ..masking.policy import PolicyResolver
-from ..security_store import AuditEventRecord, SecurityStore, new_id, utc_now
+from ..security_store import AuditEventRecord, SecurityStore, utc_now
 
 logger = logging.getLogger(__name__)
 
@@ -167,7 +167,8 @@ class QueryService:
         try:
             validated_sql = SQLGuard.validate_analyst_sql(sql)
         except SQLValidationError as exc:
-            self._audit(
+            append_session_audit(
+                self._store,
                 session,
                 event_type="SUSPICIOUS_SQL_ATTEMPT",
                 severity="HIGH",
@@ -188,7 +189,8 @@ class QueryService:
                 truncated = len(fetched) > capped
                 rows = [tuple(r) for r in fetched[:capped]]
         except Exception as exc:
-            self._audit(
+            append_session_audit(
+                self._store,
                 session,
                 event_type="QUERY_FAILED",
                 severity="MEDIUM",
@@ -201,7 +203,8 @@ class QueryService:
             conn.close()
 
         dur_ms = round((time.perf_counter() - t0) * 1000, 2)
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="QUERY_EXECUTED",
             severity="INFO",
@@ -273,7 +276,8 @@ class QueryService:
             conn.close()
 
         self._detect_and_audit_expired_access(session, list(queries.keys()))
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="SUPPORT_CASE_VIEWED",
             severity="INFO",
@@ -317,7 +321,8 @@ class QueryService:
             c for c in cols if self._is_bg_active_safe(session.username, table_name, c)
         ]
         self._detect_and_audit_expired_access(session, [table_name])
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="SUPPORT_VIEW_BROWSED",
             severity="INFO",
@@ -371,7 +376,8 @@ class QueryService:
                 if g.table_name in tables and g.grant_status in ("EXPIRED", "REVOKED"):
                     age_sec = (now - (g.revoked_at or g.expires_at)).total_seconds()
                     if 0 <= age_sec <= 3600:
-                        self._audit(
+                        append_session_audit(
+                            self._store,
                             session,
                             event_type="BREAK_GLASS_EXPIRED_ATTEMPT",
                             severity="HIGH",
@@ -385,31 +391,3 @@ class QueryService:
                         )
         except Exception as exc:
             logger.debug("Expired-grant check skipped: %s", exc)
-
-    def _audit(
-        self,
-        session: AuthSession,
-        *,
-        event_type: str,
-        severity: str,
-        resource: str,
-        outcome: str,
-        details: dict[str, Any],
-    ) -> None:
-        try:
-            self._store.append_audit_event(
-                AuditEventRecord(
-                    event_id=new_id("AUD"),
-                    ts=utc_now(),
-                    actor=session.username,
-                    actor_role=session.role,
-                    event_type=event_type,
-                    severity=severity,
-                    database_id=session.db_backend,
-                    resource=resource,
-                    outcome=outcome,
-                    details=details,
-                )
-            )
-        except Exception as exc:
-            logger.debug("Query audit skipped: %s", exc)

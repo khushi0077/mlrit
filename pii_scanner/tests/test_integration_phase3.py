@@ -6,19 +6,15 @@ Requires live PostgreSQL 16 and MySQL 8.0 instances with masking applied
 
 from __future__ import annotations
 
-import os
 import re
-import time
 from pathlib import Path
 
 import psycopg2
 import pymysql
 import pytest
-import yaml
 
 from pii_scanner import config
 from pii_scanner.auth import AuthService, AuthenticationError, AuthorizationError, open_role_connection
-from pii_scanner.security_store import MySQLSecurityStore, PostgresSecurityStore
 from pii_scanner.services.admin_service import AdminService
 from pii_scanner.services.break_glass_service import BreakGlassService
 from pii_scanner.services.exposure_service import ExposureMapService

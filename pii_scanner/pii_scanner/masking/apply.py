@@ -8,7 +8,6 @@ printed or logged — including dry-run output and failure warnings.
 from __future__ import annotations
 
 import logging
-import re
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -36,39 +35,26 @@ _NAME_SOURCE_COLUMNS: list[tuple[str, str]] = [
 ]
 
 
-def _load_name_set_pg(conn) -> frozenset[str]:
+def load_name_set(conn, dialect: str) -> frozenset[str]:
+    """Load distinct lowercase person names from the raw tables without persisting them."""
     names: set[str] = set()
     for tbl, col in _NAME_SOURCE_COLUMNS:
+        query = (
+            f'SELECT "{col}"::text FROM public."{tbl}"'
+            if dialect == "postgres"
+            else f"SELECT `{col}` FROM saffron_bank.`{tbl}`"
+        )
         try:
             with conn.cursor() as cur:
-                cur.execute(f'SELECT "{col}"::text FROM public."{tbl}"')
-                for (v,) in cur.fetchall():
-                    if v and len(v.strip()) > 1:
-                        names.add(v.strip().lower())
-        except Exception as exc:
+                cur.execute(query)
+                for (val,) in cur.fetchall():
+                    if val and len(str(val).strip()) > 1:
+                        names.add(str(val).strip().lower())
+        except Exception as exc:  # pragma: no cover - column may be absent
             if not getattr(conn, "autocommit", True):
                 conn.rollback()
             logger.debug("name source skip %s.%s: %s", tbl, col, exc)
     return frozenset(names)
-
-
-def _load_name_set_mysql(conn) -> frozenset[str]:
-    names: set[str] = set()
-    for tbl, col in _NAME_SOURCE_COLUMNS:
-        try:
-            with conn.cursor() as cur:
-                cur.execute(f"SELECT `{col}` FROM saffron_bank.`{tbl}`")
-                for (v,) in cur.fetchall():
-                    if v and len(str(v).strip()) > 1:
-                        names.add(str(v).strip().lower())
-        except Exception as exc:
-            if not getattr(conn, "autocommit", True):
-                conn.rollback()
-            logger.debug("name source skip %s.%s: %s", tbl, col, exc)
-    return frozenset(names)
-
-
-# Name matching delegated to pii_scanner.detectors.freetext (_build_word_index / has_known_name)
 
 
 def _load_catalog(catalog_path: Path) -> list[CatalogEntry]:
@@ -234,11 +220,7 @@ def _crosscheck_patterns(rules_path: Path) -> None:
 
 def _populate_name_flags_pg(conn_params: dict, catalog: list[CatalogEntry],
                              name_set: frozenset[str]) -> None:
-    """Populate _masking.name_flags for free-text columns with PERSON_NAME.
-
-    Uses a dedicated connection with autocommit=True to avoid transaction
-    state conflicts with the main apply connection.
-    """
+    """Populate _masking.name_flags in a dedicated non-autocommit transaction."""
     import psycopg2 as _pg
     word_index = _build_word_index(name_set)
     targets = [
@@ -294,7 +276,7 @@ def _populate_name_flags_mysql(conn, catalog: list[CatalogEntry],
     if not targets:
         return
 
-    from .generators.mysql import _PK_MAP, _bq
+    from .generators.mysql import _PK_MAP
     inserted = 0
 
     # Ensure the table exists in saffron_masking
@@ -384,7 +366,7 @@ def apply_postgres(
         if not dry_run:
             # Populate name flags (requires Python name set + DB connection)
             print("  Computing per-row name flags …")
-            name_set = _load_name_set_pg(conn)
+            name_set = load_name_set(conn, "postgres")
             conn_params = dict(
                 host=settings["pg_host"], port=settings["pg_port"],
                 dbname=settings["pg_db"], user=settings["pg_user"],
@@ -463,7 +445,7 @@ def apply_mysql(
         if not dry_run:
             # Populate name flags
             print("  Computing per-row name flags …")
-            name_set = _load_name_set_mysql(conn)
+            name_set = load_name_set(conn, "mysql")
             _populate_name_flags_mysql(conn, catalog, name_set)
 
             print("  Verifying raw table checksums unchanged …")

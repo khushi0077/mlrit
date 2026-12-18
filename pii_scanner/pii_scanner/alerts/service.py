@@ -5,10 +5,10 @@ from __future__ import annotations
 import logging
 from typing import Any
 
-from ..auth import AuthSession, require_roles
+from ..auth import AuthSession, append_session_audit, require_roles
 from ..config import get_ai_config
 from ..masking.apply import _secrets
-from ..security_store import AuditEventRecord, SecurityAlertRecord, SecurityStore, new_id, utc_now
+from ..security_store import SecurityAlertRecord, SecurityStore, new_id, utc_now
 from .ai_analyzer import AIAnalyzer
 from .models import AIAnalysisResult, ALERT_STATUSES, SEVERITIES
 from .rules_engine import evaluate_deterministic_rules
@@ -85,7 +85,8 @@ class SecurityAlertService:
                 )
                 alerts.append(self._store.upsert_alert(corr))
 
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="SECURITY_ANALYSIS_RUN",
             severity="INFO",
@@ -123,7 +124,8 @@ class SecurityAlertService:
         updated = self._store.update_alert_status(
             alert_id, status="ACKNOWLEDGED", actor=session.username
         )
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="ALERT_ACKNOWLEDGED",
             severity="INFO",
@@ -144,7 +146,8 @@ class SecurityAlertService:
         updated = self._store.update_alert_status(
             alert_id, status="RESOLVED", actor=session.username, note=clean_note
         )
-        self._audit(
+        append_session_audit(
+            self._store,
             session,
             event_type="ALERT_RESOLVED",
             severity="INFO",
@@ -154,32 +157,3 @@ class SecurityAlertService:
             details={"title": updated.title, "note_length": len(clean_note)},
         )
         return updated
-
-    def _audit(
-        self,
-        session: AuthSession,
-        *,
-        event_type: str,
-        severity: str,
-        database_id: str,
-        resource: str,
-        outcome: str,
-        details: dict[str, Any],
-    ) -> None:
-        try:
-            self._store.append_audit_event(
-                AuditEventRecord(
-                    event_id=new_id("AUD"),
-                    ts=utc_now(),
-                    actor=session.username,
-                    actor_role=session.role,
-                    event_type=event_type,
-                    severity=severity,
-                    database_id=database_id,
-                    resource=resource,
-                    outcome=outcome,
-                    details=details,
-                )
-            )
-        except Exception as exc:
-            logger.debug("Alert audit skipped: %s", exc)

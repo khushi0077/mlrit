@@ -17,8 +17,7 @@ from pii_scanner.crypto import (
     mask_hmac_display,
     normalize_hmac_input,
 )
-from pii_scanner.masking.apply import ApplySummary, _execute_mysql, _execute_pg, _secrets
-from pii_scanner.masking.audit import AuditSummary
+from pii_scanner.masking.apply import _execute_mysql, _execute_pg, _secrets
 from pii_scanner.masking.generators.mysql import MySQLSQLGenerator
 from pii_scanner.masking.generators.postgres import PostgresSQLGenerator
 from pii_scanner.masking.policy import PolicyResolver

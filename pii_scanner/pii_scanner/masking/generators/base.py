@@ -11,7 +11,7 @@ import abc
 from dataclasses import dataclass
 from typing import Any
 
-from ..policy import MaskingAction, PolicyResolver
+from ..policy import PolicyResolver
 
 PK_MAP: dict[str, str] = {
     "accounts":                "account_no",

@@ -15,9 +15,10 @@ from typing import Any
 import yaml
 from dotenv import load_dotenv
 
-# Resolved once; callers import ``settings`` and ``rules``.
+# Module-level singletons populated by load().
 settings: dict[str, Any] = {}
 rules: dict[str, Any] = {}
+policy: dict[str, Any] = {}
 
 _PROJECT_ROOT = Path(__file__).parent.parent
 _RULES_PATH = _PROJECT_ROOT / "rules.yaml"
@@ -28,13 +29,12 @@ _EXTRA_USERS_CSV = _PROJECT_ROOT / "users_extra.csv"
 
 def load(env_path: Path | None = None) -> None:
     """Load .env, rules.yaml, and policy.yaml. Safe to call multiple times."""
-    global settings, rules
+    global settings, rules, policy
 
-    # --- .env ---------------------------------------------------------------
     if env_path:
         load_dotenv(env_path, override=True)
     else:
-        load_dotenv(override=False)  # pick up .env from cwd or parents
+        load_dotenv(override=False)
 
     settings = {
         # PostgreSQL
@@ -67,15 +67,12 @@ def load(env_path: Path | None = None) -> None:
         "ai_timeout_seconds": float(os.getenv("AI_TIMEOUT_SECONDS", "15")),
     }
 
-    # --- rules.yaml ---------------------------------------------------------
     with open(_RULES_PATH, encoding="utf-8") as fh:
         rules = yaml.safe_load(fh)
 
-    # --- policy.yaml --------------------------------------------------------
     if _POLICY_PATH.exists():
-        import pii_scanner.config as _self  # avoid circular at module level
         with open(_POLICY_PATH, encoding="utf-8") as fh:
-            _self.policy = yaml.safe_load(fh)
+            policy = yaml.safe_load(fh)
 
 
 def get_role_password(settings_dict: dict[str, Any], role_name: str) -> str:
@@ -129,14 +126,10 @@ def get_ai_config(settings_dict: dict[str, Any]) -> dict[str, Any]:
 
 def save_policy(policy_dict: dict[str, Any], policy_path: Path | None = None) -> None:
     """Persist policy.yaml atomically and refresh the module-level singleton."""
-    import pii_scanner.config as _self
+    global policy
     target = policy_path or _POLICY_PATH
     tmp = target.with_suffix(".yaml.tmp")
     with open(tmp, "w", encoding="utf-8") as fh:
         yaml.safe_dump(policy_dict, fh, default_flow_style=False, sort_keys=False, allow_unicode=True)
     tmp.replace(target)
-    _self.policy = policy_dict
-
-
-# module-level policy singleton (populated by load())
-policy: dict[str, Any] = {}
+    policy = policy_dict

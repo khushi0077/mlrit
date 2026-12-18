@@ -40,8 +40,6 @@ class PostgresAdapter(AbstractAdapter):
         )
         self._conn.autocommit = True
 
-    # ── schema discovery ────────────────────────────────────────────────────
-
     def list_tables(self) -> list[str]:
         """Return all base table names in the public schema."""
         with self._conn.cursor() as cur:
@@ -79,8 +77,6 @@ class PostgresAdapter(AbstractAdapter):
                 for row in cur.fetchall()
             ]
 
-    # ── data streaming ──────────────────────────────────────────────────────
-
     def stream_column_values(
         self,
         table: str,
@@ -110,15 +106,13 @@ class PostgresAdapter(AbstractAdapter):
                     rows = cur.fetchmany(batch_size)
                     if not rows:
                         break
-                    yield [row[0] for row in rows]  # row[0] is str | None
+                    yield [row[0] for row in rows]
             self._conn.commit()
         except Exception:
             self._conn.rollback()
             raise
         finally:
             self._conn.autocommit = True
-
-    # ── convenience ─────────────────────────────────────────────────────────
 
     def row_count(self, table: str) -> int:
         with self._conn.cursor() as cur:
